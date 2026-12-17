@@ -1777,40 +1777,9 @@ function createCardFace(card: Card, maxAniso: number): THREE.CanvasTexture {
   ctx.restore();
   drawSuitPath(ctx, card.suit, w - 80, h - 190, 41, true);
 
-  // Center playfield
-  if (card.rank === 14) {
-    // Ornate Ace centerpiece
-    if (card.suit === 'spades') {
-      ctx.strokeStyle = 'rgba(182, 134, 48, 0.88)';
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.arc(w / 2, h / 2, 122, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(10, 12, 16, 0.44)';
-      ctx.lineWidth = 2.6;
-      ctx.setLineDash([8, 6]);
-      ctx.beginPath();
-      ctx.arc(w / 2, h / 2, 108, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      ctx.fillStyle = ink;
-      drawSuitPath(ctx, 'spades', w / 2, h / 2 - 4, 90);
-
-      ctx.fillStyle = 'rgba(10, 12, 16, 0.78)';
-      ctx.font = '800 20px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('VELVET CLUB', w / 2, h / 2 + 138);
-    } else {
-      ctx.fillStyle = ink;
-      drawSuitPath(ctx, card.suit, w / 2, h / 2, 132);
-    }
-  } else {
-    // Match the 2D hand-card face: one oversized suit symbol in the middle.
-    ctx.fillStyle = ink;
-    drawSuitPath(ctx, card.suit, w / 2, h / 2, 132);
-  }
+  // Center playfield: every non-joker rank uses one uniform oversized suit symbol.
+  ctx.fillStyle = ink;
+  drawSuitPath(ctx, card.suit, w / 2, h / 2, 132);
 
   ctx.restore();
   return finalizeColorTexture(canvas, maxAniso);
