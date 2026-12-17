@@ -96,6 +96,22 @@ test('late registration and rebuy windows share the first 20% of levels', () => 
 test('tournament config validation rejects impossible setups', () => {
   const config = createDefaultTournamentConfig();
   assert.equal(sanitizeTournamentConfig(config).ok, true);
+  assert.equal(config.botCount, 0);
+
+  const withBots = sanitizeTournamentConfig({
+    ...config,
+    maxPlayers: 5,
+    botCount: 3,
+  });
+  assert.equal(withBots.ok, true);
+  if (withBots.ok) assert.equal(withBots.config.botCount, 3);
+
+  const tooManyBots = sanitizeTournamentConfig({
+    ...config,
+    maxPlayers: 5,
+    botCount: 5,
+  });
+  assert.equal(tooManyBots.ok, false);
 
   const badPlayers = sanitizeTournamentConfig({
     ...config,

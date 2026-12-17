@@ -131,6 +131,7 @@ export function createDefaultTournamentConfig(): TournamentConfig {
     }),
     maxRebuys: 0,
     allowLateRegistration: false,
+    botCount: 0,
   };
 }
 
@@ -246,6 +247,15 @@ export function sanitizeTournamentConfig(
     return { ok: false, error: '最少开赛人数不能大于参赛人数上限' };
   }
 
+  const botCount = readInt(
+    'botCount',
+    defaults.botCount,
+    0,
+    maxPlayers.value - 1,
+    'AI 陪练数量'
+  );
+  if (!botCount.ok) return botCount;
+
   const blindMode: TournamentBlindMode =
     obj.blindMode === 'hands' ? 'hands' : 'time';
 
@@ -356,6 +366,7 @@ export function sanitizeTournamentConfig(
       blindLevels,
       maxRebuys: maxRebuys.value,
       allowLateRegistration,
+      botCount: botCount.value,
     },
   };
 }

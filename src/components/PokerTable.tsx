@@ -507,7 +507,7 @@ export function PokerTable({
   const tournamentFinished = tournament?.status === 'finished';
   const tournamentWaiting = tournament?.status === 'waiting';
   const tournamentCanStartCount = tournament
-    ? table.players.filter((p) => !p.isBot && (tournamentWaiting || p.chips > 0)).length
+    ? table.players.filter((p) => tournamentWaiting || p.chips > 0).length
     : 0;
   const hasEnoughPlayersToStart =
     !tournamentFinished &&
@@ -735,8 +735,7 @@ export function PokerTable({
         : '锦标赛已结束';
     }
     if (tournament?.status === 'waiting') {
-      const humanCount = table.players.filter((p) => !p.isBot).length;
-      return `锦标赛等待开赛：当前 ${humanCount} 人，至少 ${tournament.config.minPlayers} 人，由房主统一开赛`;
+      return `锦标赛等待开赛：当前 ${table.players.length} 人，至少 ${tournament.config.minPlayers} 人，由房主统一开赛`;
     }
     if (table.allInRunout) {
       return '全员全下 · 正在自动逐街翻牌决胜…';
@@ -1259,6 +1258,11 @@ export function PokerTable({
               <span>
                 剩余 {tournament.playersRemaining} 人 · 报名 {tournament.entries} 人次
               </span>
+              {tournament.config.botCount > 0 && (
+                <span className="font-mono-num text-[#A1ABA6]">
+                  AI 陪练 {tournament.config.botCount} 人
+                </span>
+              )}
               {tournament.status === 'running' &&
                 tournament.rebuyWindowOpen &&
                 tournament.config.maxRebuys > 0 && (

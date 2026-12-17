@@ -43,6 +43,8 @@ export interface TournamentConfig {
   maxRebuys: number;
   /** Whether new players may enter after the tournament has started (inside the shared cutoff window). */
   allowLateRegistration: boolean;
+  /** Number of AI players configured at room creation. Cannot be changed afterwards. */
+  botCount: number;
 }
 
 export interface TournamentView {

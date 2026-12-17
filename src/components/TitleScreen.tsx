@@ -168,6 +168,9 @@ export function TitleScreen({
   const [tAllowLateReg, setTAllowLateReg] = useState<boolean>(
     DEFAULT_TOURNAMENT_CONFIG.allowLateRegistration
   );
+  const [tBotCount, setTBotCount] = useState<number>(
+    DEFAULT_TOURNAMENT_CONFIG.botCount
+  );
   const [tLevels, setTLevels] = useState<TournamentBlindLevel[]>(
     DEFAULT_TOURNAMENT_CONFIG.blindLevels
   );
@@ -331,6 +334,7 @@ export function TitleScreen({
         handsPerLevel: tHandsPerLevel,
         maxRebuys: tMaxRebuys,
         allowLateRegistration: tAllowLateReg,
+        botCount: tBotCount,
         blindLevels: tLevels,
       });
       if (!parsed.ok) {
@@ -942,12 +946,47 @@ export function TitleScreen({
                         min={2}
                         max={22}
                         value={tMaxPlayers}
-                        onChange={(e) =>
-                          setTMaxPlayers(Number(e.target.value))
-                        }
+                        onChange={(e) => {
+                          const nextMax = Number(e.target.value);
+                          setTMaxPlayers(nextMax);
+                          if (tBotCount > Math.max(0, nextMax - 1)) {
+                            setTBotCount(Math.max(0, nextMax - 1));
+                          }
+                        }}
                         className="font-mono-num mt-1 h-7 w-full bg-transparent text-sm font-semibold text-[#F3F1EC] focus:outline-none"
                       />
                     </label>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded border border-white/[0.1] bg-[#080A0B]/70 px-3 py-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[#E8EDE9]">
+                        AI 陪练数量（仅创建时配置）
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-[#7D8782]">
+                        AI 陪练立即入桌并计入开赛人数与参赛人数上限，开赛后不可增减
+                      </div>
+                    </div>
+                    <input
+                      id="tournament-bot-count-input"
+                      data-testid="tournament-bot-count-input"
+                      type="number"
+                      min={0}
+                      max={Math.max(0, tMaxPlayers - 1)}
+                      value={tBotCount}
+                      onChange={(e) =>
+                        setTBotCount(
+                          Math.max(
+                            0,
+                            Math.min(
+                              Math.max(0, tMaxPlayers - 1),
+                              Number(e.target.value)
+                            )
+                          )
+                        )
+                      }
+                      className="font-mono-num h-8 w-20 shrink-0 rounded border border-white/[0.12] bg-[#080A0B] px-2 text-center text-xs text-[#F3F1EC] focus:border-[#D4A853] focus:outline-none"
+                    />
                   </div>
 
                   <div className="rounded border border-white/[0.1] bg-[#080A0B]/70 p-3">
@@ -1178,8 +1217,9 @@ export function TitleScreen({
                   </label>
 
                   <p className="text-[10px] leading-relaxed text-[#7D8782]">
-                    锦标赛无报名阶段：全体进房后由房主统一开赛；连续 3
-                    次超时或主动离开判负淘汰；机器人不参与锦标赛
+                    锦标赛无报名阶段：全体进房后由房主统一开赛（AI
+                    陪练计入开赛人数）；连续 3 次超时或主动离开判负淘汰；AI
+                    陪练仅可在创建牌桌时配置
                   </p>
                 </>
               )}

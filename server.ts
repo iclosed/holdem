@@ -506,6 +506,17 @@ function createCustomRoom(params: {
     handRecordedForHandNumber: 0,
     opponentProfiler: new SessionOpponentProfiler(),
   };
+  if (tournamentConfig && tournamentConfig.botCount > 0) {
+    for (let i = 0; i < tournamentConfig.botCount; i += 1) {
+      const added = addSingleBotToRoom(ctx);
+      if (!added.ok) {
+        return {
+          ok: false,
+          error: added.error ?? "无法创建锦标赛机器人",
+        };
+      }
+    }
+  }
   rooms.set(id, ctx);
   return { ok: true, ctx };
 }
@@ -585,7 +596,7 @@ function eliminateTournamentPlayer(
 ): void {
   const t = ctx.tournament;
   const player = ctx.state.players.find((p) => p.id === playerId);
-  if (!t || !player || player.isBot) return;
+  if (!t || !player) return;
   const uid = ctx.playerUids.get(playerId) ?? null;
   t.eliminatedIds.add(playerId);
   if (uid) t.eliminatedUids.add(uid);
@@ -596,6 +607,7 @@ function eliminateTournamentPlayer(
   ctx.playerUids.delete(playerId);
   ctx.consecutiveTimeouts.delete(playerId);
   ctx.opponentProfiler.resetPlayer(playerId);
+  if (player.isBot) ctx.botStats.delete(playerId);
 }
 
 function assignTournamentBustedPlayers(ctx: RoomContext, now: number): boolean {
@@ -604,9 +616,21 @@ function assignTournamentBustedPlayers(ctx: RoomContext, now: number): boolean {
   const windowOpen = isTournamentRebuyWindow(ctx);
   let changed = false;
   for (const player of [...ctx.state.players]) {
-    if (player.isBot || player.chips > 0) continue;
+    if (player.chips > 0) continue;
     const used = t.rebuys.get(player.id) ?? 0;
     const canRebuy = windowOpen && used < t.config.maxRebuys;
+    if (player.isBot) {
+      if (canRebuy) {
+        const rebought = rebuyTournamentPlayer(ctx, player.id);
+        if (rebought.ok) {
+          changed = true;
+          continue;
+        }
+      }
+      eliminateTournamentPlayer(ctx, player.id, "筹码耗尽，出局");
+      changed = true;
+      continue;
+    }
     if (canRebuy) {
       if (!t.reentryDeadlines.has(player.id)) {
         t.reentryDeadlines.set(
@@ -646,11 +670,12 @@ function finishTournamentIfDecided(ctx: RoomContext, now: number): boolean {
   const { state } = ctx;
   if (state.phase !== "waiting" && state.phase !== "showdown") return false;
 
-  const humans = state.players.filter((p) => !p.isBot);
-  const active = humans.filter((p) => p.chips > 0);
+  const players = state.players;
+  const active = players.filter((p) => p.chips > 0);
   const windowOpen = isTournamentRebuyWindow(ctx);
-  const pendingReentry = humans.filter(
+  const pendingReentry = players.filter(
     (p) =>
+      !p.isBot &&
       p.chips <= 0 &&
       windowOpen &&
       (t.rebuys.get(p.id) ?? 0) < t.config.maxRebuys &&
@@ -659,12 +684,12 @@ function finishTournamentIfDecided(ctx: RoomContext, now: number): boolean {
   if (active.length > 1) return false;
   if (pendingReentry.length > 0) return false;
 
-  for (const player of [...humans]) {
+  for (const player of [...players]) {
     if (player.chips <= 0) {
       eliminateTournamentPlayer(ctx, player.id, "锦标赛结束，出局");
     }
   }
-  const winner = ctx.state.players.find((p) => !p.isBot && p.chips > 0) ?? null;
+  const winner = ctx.state.players.find((p) => p.chips > 0) ?? null;
   t.status = "finished";
   t.finishedAt = now;
   t.championId = winner?.id ?? null;
@@ -719,20 +744,20 @@ function startTournament(
   if (ctx.state.phase !== "waiting" && ctx.state.phase !== "showdown") {
     return { ok: false, error: "当前牌局尚未结束" };
   }
-  const humans = ctx.state.players.filter((p) => !p.isBot);
-  if (humans.length < t.config.minPlayers) {
+  const participants = ctx.state.players;
+  if (participants.length < t.config.minPlayers) {
     return {
       ok: false,
-      error: `至少需要 ${t.config.minPlayers} 名玩家才能开赛`,
+      error: `至少需要 ${t.config.minPlayers} 名参赛者才能开赛`,
     };
   }
-  if (humans.length < 2) {
-    return { ok: false, error: "至少需要 2 名玩家才能开赛" };
+  if (participants.length < 2) {
+    return { ok: false, error: "至少需要 2 名参赛者才能开赛" };
   }
   t.status = "running";
   t.startedAt = now;
   t.finishedAt = null;
-  t.entries = humans.length;
+  t.entries = participants.length;
   t.championId = null;
   t.championName = null;
   t.reentryDeadlines.clear();
@@ -742,7 +767,9 @@ function startTournament(
   ctx.state.nextHandAt = null;
   pushTournamentLog(
     ctx,
-    `锦标赛开赛：${humans.length} 人 · 第 1/${t.config.blindLevels.length} 级 · 初始盲注 ${ctx.state.smallBlind}/${ctx.state.bigBlind}`,
+    `锦标赛开赛：${participants.length} 人${
+      t.config.botCount > 0 ? `（含 AI 陪练 ${t.config.botCount} 人）` : ""
+    } · 第 1/${t.config.blindLevels.length} 级 · 初始盲注 ${ctx.state.smallBlind}/${ctx.state.bigBlind}`,
   );
   return { ok: true };
 }
@@ -790,7 +817,7 @@ function buildTournamentView(
       (windowOpen && t.config.allowLateRegistration),
     rebuyWindowOpen: windowOpen,
     entries: t.status === "waiting" ? ctx.state.players.length : t.entries,
-    playersRemaining: ctx.state.players.filter((p) => !p.isBot).length,
+    playersRemaining: ctx.state.players.length,
     championId: t.championId,
     championName: t.championName,
     myStatus,
@@ -1523,10 +1550,14 @@ function broadcastRoomState(ctx: RoomContext): void {
     const hasFundedHuman = state.players.some(
       (p) => !p.isBot && p.connected && p.chips > 0,
     );
+    const tournamentRunning = ctx.tournament?.status === "running";
+    const activePlayerCount = state.players.filter((p) => p.chips > 0).length;
     const canScheduleAutoNext =
       state.autoNextHandEnabled &&
-      hasFundedHuman &&
-      state.players.filter((p) => p.chips > 0 || p.isBot).length >= 2;
+      (tournamentRunning
+        ? activePlayerCount >= 2
+        : hasFundedHuman &&
+          state.players.filter((p) => p.chips > 0 || p.isBot).length >= 2);
     if (!canScheduleAutoNext) {
       state.nextHandAt = null;
     } else if (!state.nextHandAt) {
@@ -1593,11 +1624,12 @@ function scheduleAutoNextHandIfNeeded(ctx: RoomContext): void {
   const hasHuman = state.players.some(
     (p) => !p.isBot && p.connected && p.chips > 0,
   );
-  if (!hasHuman) return;
+  const tournamentRunning = ctx.tournament?.status === "running";
+  if (!hasHuman && !tournamentRunning) return;
 
-  const potentialNextHandPlayers = state.players.filter(
-    (p) => p.chips > 0 || p.isBot,
-  ).length;
+  const potentialNextHandPlayers = tournamentRunning
+    ? state.players.filter((p) => p.chips > 0).length
+    : state.players.filter((p) => p.chips > 0 || p.isBot).length;
   if (potentialNextHandPlayers < 2) {
     return;
   }
@@ -1617,7 +1649,7 @@ function scheduleAutoNextHandIfNeeded(ctx: RoomContext): void {
         return;
       }
     }
-    autoRebuyBustedBots(state);
+    if (!ctx.tournament) autoRebuyBustedBots(state);
     if (!canStartHand(state)) return;
     ctx.departedContributors = [];
     const started = startNewHand(state, cryptoRng, Date.now(), {
@@ -1647,7 +1679,8 @@ function scheduleBotTurnIfNeeded(ctx: RoomContext): void {
   }
 
   const hasConnectedHuman = state.players.some((p) => !p.isBot && p.connected);
-  if (!hasConnectedHuman) {
+  const tournamentRunning = ctx.tournament?.status === "running";
+  if (!hasConnectedHuman && !tournamentRunning) {
     return;
   }
 
@@ -1666,7 +1699,12 @@ function scheduleBotTurnIfNeeded(ctx: RoomContext): void {
     ) {
       return;
     }
-    if (!state.players.some((p) => !p.isBot && p.connected)) return;
+    if (
+      !state.players.some((p) => !p.isBot && p.connected) &&
+      !(ctx.tournament && ctx.tournament.status === "running")
+    ) {
+      return;
+    }
 
     const commitBotAction = (
       action: ReturnType<typeof chooseBotAction>,
@@ -2743,10 +2781,7 @@ async function startServer() {
                 }
                 isTournamentLateEntry = true;
               }
-              if (
-                ctx.state.players.filter((p) => !p.isBot).length >=
-                tournament.config.maxPlayers
-              ) {
+              if (ctx.state.players.length >= tournament.config.maxPlayers) {
                 sendJson(ws, {
                   type: "error",
                   message: `本场锦标赛人数已达上限（${tournament.config.maxPlayers} 人）`,
@@ -3095,7 +3130,7 @@ async function startServer() {
               return;
             }
           }
-          autoRebuyBustedBots(ctx.state);
+          if (!ctx.tournament) autoRebuyBustedBots(ctx.state);
           if (!canStartHand(ctx.state)) {
             sendJson(ws, {
               type: "error",
@@ -3234,8 +3269,15 @@ async function startServer() {
             const potentialCount = ctx.state.players.filter(
               (p) => p.chips > 0 || p.isBot,
             ).length;
+            const activeTournamentCount = ctx.state.players.filter(
+              (p) => p.chips > 0,
+            ).length;
+            const canAutoNext =
+              ctx.tournament?.status === "running"
+                ? activeTournamentCount >= 2
+                : hasFundedHuman && potentialCount >= 2;
             ctx.state.nextHandAt =
-              ctx.state.autoNextHandEnabled && hasFundedHuman && potentialCount >= 2
+              ctx.state.autoNextHandEnabled && canAutoNext
                 ? Date.now() + AUTO_NEXT_HAND_DELAY_MS
                 : null;
           }
@@ -3247,7 +3289,7 @@ async function startServer() {
           if (ctx.tournament) {
             sendJson(ws, {
               type: "error",
-              message: "锦标赛不允许机器人参赛",
+              message: "锦标赛 AI 陪练仅可在创建牌桌时配置",
             });
             return;
           }
@@ -3272,7 +3314,7 @@ async function startServer() {
           if (ctx.tournament) {
             sendJson(ws, {
               type: "error",
-              message: "锦标赛不允许机器人参赛",
+              message: "锦标赛 AI 陪练仅可在创建牌桌时配置",
             });
             return;
           }
@@ -3308,6 +3350,13 @@ async function startServer() {
         }
 
         if (msg.type === "remove_bot") {
+          if (ctx.tournament) {
+            sendJson(ws, {
+              type: "error",
+              message: "锦标赛 AI 陪练仅可在创建牌桌时配置",
+            });
+            return;
+          }
           if (!isRoomHost) {
             sendJson(ws, { type: "error", message: "仅房主可移除陪练" });
             return;
