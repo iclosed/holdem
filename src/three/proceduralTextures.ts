@@ -707,82 +707,6 @@ function createCardBack(maxAniso: number): THREE.CanvasTexture {
   return finalizeColorTexture(canvas, maxAniso);
 }
 
-// Standard playing card normalized pip coordinates [nx (-1..1), ny (-1..1), inverted?]
-const NUMBER_PIP_LAYOUTS: Record<number, Array<[number, number, boolean?]>> = {
-  2: [
-    [0, -0.72],
-    [0, 0.72, true],
-  ],
-  3: [
-    [0, -0.74],
-    [0, 0],
-    [0, 0.74, true],
-  ],
-  4: [
-    [-0.56, -0.72],
-    [0.56, -0.72],
-    [-0.56, 0.72, true],
-    [0.56, 0.72, true],
-  ],
-  5: [
-    [-0.56, -0.72],
-    [0.56, -0.72],
-    [0, 0],
-    [-0.56, 0.72, true],
-    [0.56, 0.72, true],
-  ],
-  6: [
-    [-0.56, -0.72],
-    [0.56, -0.72],
-    [-0.56, 0],
-    [0.56, 0],
-    [-0.56, 0.72, true],
-    [0.56, 0.72, true],
-  ],
-  7: [
-    [-0.56, -0.74],
-    [0.56, -0.74],
-    [0, -0.37],
-    [-0.56, 0],
-    [0.56, 0],
-    [-0.56, 0.74, true],
-    [0.56, 0.74, true],
-  ],
-  8: [
-    [-0.56, -0.74],
-    [0.56, -0.74],
-    [0, -0.37],
-    [-0.56, 0],
-    [0.56, 0],
-    [0, 0.37, true],
-    [-0.56, 0.74, true],
-    [0.56, 0.74, true],
-  ],
-  9: [
-    [-0.56, -0.76],
-    [0.56, -0.76],
-    [-0.56, -0.26],
-    [0.56, -0.26],
-    [0, 0],
-    [-0.56, 0.26, true],
-    [0.56, 0.26, true],
-    [-0.56, 0.76, true],
-    [0.56, 0.76, true],
-  ],
-  10: [
-    [-0.56, -0.76],
-    [0.56, -0.76],
-    [0, -0.5],
-    [-0.56, -0.26],
-    [0.56, -0.26],
-    [-0.56, 0.26, true],
-    [0.56, 0.26, true],
-    [0, 0.5, true],
-    [-0.56, 0.76, true],
-    [0.56, 0.76, true],
-  ],
-};
-
 interface CanvasCourtPalette {
   ink: string;
   primary: string;
@@ -1880,19 +1804,14 @@ function createCardFace(card: Card, maxAniso: number): THREE.CanvasTexture {
       ctx.fillText('VELVET CLUB', w / 2, h / 2 + 138);
     } else {
       ctx.fillStyle = ink;
-      drawSuitPath(ctx, card.suit, w / 2, h / 2, 106);
+      drawSuitPath(ctx, card.suit, w / 2, h / 2, 132);
     }
   } else if (card.rank >= 11) {
     drawCourtPortrait(ctx, card.rank, card.suit, ink, w, h);
   } else {
-    const layout = NUMBER_PIP_LAYOUTS[card.rank] ?? [];
-    const spanX = 116;
-    const spanY = 208;
-    const pipR = card.rank <= 4 ? 46 : card.rank <= 7 ? 40 : 35;
+    // Match the 2D hand-card face: one oversized suit symbol in the middle.
     ctx.fillStyle = ink;
-    for (const [nx, ny, inv] of layout) {
-      drawSuitPath(ctx, card.suit, w / 2 + nx * spanX, h / 2 + ny * spanY, pipR, Boolean(inv));
-    }
+    drawSuitPath(ctx, card.suit, w / 2, h / 2, 132);
   }
 
   ctx.restore();
