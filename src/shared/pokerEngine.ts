@@ -16,6 +16,7 @@ import type {
   PlayerAction,
   PotTimelinePoint,
   Rank,
+  RoomMode,
   SidePotInfo,
   StreetPhase,
   Suit,
@@ -81,7 +82,9 @@ export function createTableState(
   startingChips: number = STARTING_CHIPS,
   turnTimeoutSec: number = DEFAULT_TURN_TIMEOUT_SEC,
   allowRebuy: boolean = true,
-  botAutoReveal: boolean = false
+  botAutoReveal: boolean = false,
+  ante: number = 0,
+  roomMode: RoomMode = 'cash'
 ): TableState {
   const safeStarting = Math.max(bigBlind * 5, Math.floor(startingChips || STARTING_CHIPS));
   const safeTurnTimeoutSec = sanitizeTurnTimeoutSec(turnTimeoutSec);
@@ -92,6 +95,8 @@ export function createTableState(
     handNumber: 0,
     smallBlind,
     bigBlind,
+    ante: Math.max(0, Math.floor(Number(ante) || 0)),
+    roomMode: roomMode === 'tournament' ? 'tournament' : 'cash',
     startingChips: safeStarting,
     allowRebuy: allowRebuy !== false,
     botAutoReveal: Boolean(botAutoReveal),
@@ -746,6 +751,13 @@ export function startNewHand(
   state.smallBlindSeatIndex = sbPlayer.seatIndex;
   state.bigBlindSeatIndex = bbPlayer.seatIndex;
 
+  if (state.ante > 0) {
+    for (const p of getSortedPlayers(state)) {
+      if (!p.inHand) continue;
+      postAnte(state, p, state.ante, now);
+    }
+  }
+
   postBlind(state, sbPlayer, state.smallBlind, '小盲', now);
   postBlind(state, bbPlayer, state.bigBlind, '大盲', now);
 
@@ -772,7 +784,12 @@ export function startNewHand(
     }
   }
 
-  pushLog(state, `--- 第 ${state.handNumber} 局开始 (盲注 ${state.smallBlind}/${state.bigBlind}) ---`);
+  pushLog(
+    state,
+    `--- 第 ${state.handNumber} 局开始 (盲注 ${state.smallBlind}/${state.bigBlind}${
+      state.ante > 0 ? `，前注 ${state.ante}` : ''
+    }) ---`
+  );
 
   // Determine first actor preflop
   const firstCandidate =
@@ -809,6 +826,10 @@ function postBlind(
   now: number
 ): void {
   const actual = Math.min(player.chips, amount);
+  if (actual <= 0) {
+    player.allIn = true;
+    return;
+  }
   player.chips -= actual;
   player.currentBet += actual;
   player.totalContributed += actual;
@@ -823,6 +844,36 @@ function postBlind(
     playerId: player.id,
     playerName: player.name,
     actionType: 'blind',
+    actionLabel: player.lastActionLabel,
+    amountAdded: actual,
+    timestamp: now,
+  });
+}
+
+function postAnte(
+  state: TableState,
+  player: TablePlayer,
+  amount: number,
+  now: number
+): void {
+  const actual = Math.min(player.chips, amount);
+  if (actual <= 0) {
+    if (player.chips === 0) player.allIn = true;
+    return;
+  }
+  player.chips -= actual;
+  player.totalContributed += actual;
+  state.pot += actual;
+  if (player.chips === 0) {
+    player.allIn = true;
+    player.lastActionLabel = `前注全下 ${actual}`;
+  } else {
+    player.lastActionLabel = `前注 ${actual}`;
+  }
+  recordActionAndPot(state, {
+    playerId: player.id,
+    playerName: player.name,
+    actionType: 'ante',
     actionLabel: player.lastActionLabel,
     amountAdded: actual,
     timestamp: now,
@@ -1738,6 +1789,8 @@ export function sanitizeTableForPlayer(state: TableState, viewerId: string): Cli
     handNumber: state.handNumber,
     smallBlind: state.smallBlind,
     bigBlind: state.bigBlind,
+    ante: state.ante,
+    roomMode: state.roomMode,
     startingChips: state.startingChips,
     allowRebuy: state.allowRebuy,
     botAutoReveal: Boolean(state.botAutoReveal),

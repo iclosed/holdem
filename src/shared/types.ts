@@ -12,6 +12,65 @@ export type Rank = 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14; // 11
 
 export type JokerKind = 'little' | 'big';
 
+export type RoomMode = 'cash' | 'tournament';
+
+export type TournamentBlindMode = 'time' | 'hands';
+
+export type TournamentStatus = 'waiting' | 'running' | 'finished';
+
+export interface TournamentBlindLevel {
+  /** Small blind for this level. */
+  smallBlind: number;
+  /** Big blind for this level. */
+  bigBlind: number;
+  /** Per-player ante for this level; 0 means no ante. */
+  ante: number;
+}
+
+export interface TournamentConfig {
+  /** Starting stack for every entry (also the fixed buy-in). */
+  buyIn: number;
+  /** Planned total duration in minutes. Used to recommend the schedule. */
+  durationMinutes: number;
+  minPlayers: number;
+  maxPlayers: number;
+  /** Blind level length is measured either in minutes or in played hands. */
+  blindMode: TournamentBlindMode;
+  levelDurationMinutes: number;
+  handsPerLevel: number;
+  blindLevels: TournamentBlindLevel[];
+  /** Maximum number of rebuys/re-entries per player. 0 = freezeout. */
+  maxRebuys: number;
+  /** Whether new players may enter after the tournament has started (inside the shared cutoff window). */
+  allowLateRegistration: boolean;
+}
+
+export interface TournamentView {
+  config: TournamentConfig;
+  status: TournamentStatus;
+  /** 1-based current blind level (1 shown before the tournament starts). */
+  currentLevel: number;
+  levelCount: number;
+  startedAt: number | null;
+  levelStartedAt: number | null;
+  /** Time-based mode only: timestamp at which the next level is due. */
+  nextLevelAt: number | null;
+  /** Hand-based mode only: played hands remaining before the next level. */
+  handsUntilLevelUp: number | null;
+  /** True while new players can still join after the start. */
+  lateRegistrationOpen: boolean;
+  /** True while existing players can still rebuy / re-enter. */
+  rebuyWindowOpen: boolean;
+  entries: number;
+  playersRemaining: number;
+  championId: string | null;
+  championName: string | null;
+  myStatus: 'active' | 'eliminated' | 'champion' | 'not_seated';
+  myRebuys: number;
+  /** Pending busted player's re-entry deadline (Unix ms), if any. */
+  myRebuyDeadline: number | null;
+}
+
 export interface Card {
   suit: Suit;
   rank: Rank;
@@ -329,6 +388,8 @@ export interface TableState {
   handNumber: number;
   smallBlind: number;
   bigBlind: number;
+  ante: number;
+  roomMode: RoomMode;
   startingChips: number;
   allowRebuy: boolean;
   botAutoReveal?: boolean;
@@ -395,6 +456,8 @@ export interface ClientTableView {
   handNumber: number;
   smallBlind: number;
   bigBlind: number;
+  ante: number;
+  roomMode: RoomMode;
   startingChips: number;
   allowRebuy: boolean;
   botAutoReveal?: boolean;
@@ -422,6 +485,8 @@ export interface ClientTableView {
   analytics: RoomAnalyticsView;
   myAvailableActions: AvailableActions | null;
   myHandEvaluation: HandEvaluation | null;
+  /** Present only for tournament rooms. Filled by the server per viewer. */
+  tournament?: TournamentView;
 }
 
 export interface LeaderboardEntry {
@@ -456,6 +521,16 @@ export interface RoomSummary {
   allowRebuy: boolean;
   botAutoReveal?: boolean;
   createdAt: number;
+  roomMode?: RoomMode;
+  tournament?: {
+    status: TournamentStatus;
+    currentLevel: number;
+    levelCount: number;
+    buyIn: number;
+    minPlayers: number;
+    maxPlayers: number;
+    entries: number;
+  };
 }
 
 export interface ChatMessage {
@@ -513,6 +588,8 @@ export type ClientWsMessage =
       turnTimeoutSec?: number;
       allowRebuy?: boolean;
       botAutoReveal?: boolean;
+      roomMode?: RoomMode;
+      tournament?: TournamentConfig;
     }
   | { type: 'delete_room'; roomId: string }
   | { type: 'leave_room' }
@@ -547,4 +624,3 @@ export type ServerWsMessage =
   | { type: 'achievement_unlocked'; achievementIds: AchievementId[] }
   | { type: 'error'; message: string }
   | { type: 'pong' };
-

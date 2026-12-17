@@ -498,6 +498,29 @@ export function generateHandReview(params: GenerateHandReviewParams): HandReview
     const toCallBefore = Math.max(0, streetCurrentBet - actorContribBefore);
     const actorPosition = positionMap.get(pt.actorId);
 
+    if (pt.actionType === 'ante') {
+      if (pt.actorId === heroId) {
+        heroStackNow = Math.max(0, heroStackNow - pt.amountAdded);
+      }
+      runningPot = pt.potAfter;
+      streetPotBounds.get(pt.street)!.end = pt.potAfter;
+      const anteEvents = streetEventsMap.get(pt.street) ?? [];
+      anteEvents.push({
+        step: pt.step,
+        actorId: pt.actorId,
+        actorName: pt.actorName,
+        actorPosition,
+        isHero: pt.actorId === heroId,
+        actionType: pt.actionType,
+        actionLabel: pt.actionLabel,
+        amountAdded: pt.amountAdded,
+        potAfter: pt.potAfter,
+        betToPotPct: null,
+      });
+      streetEventsMap.set(pt.street, anteEvents);
+      continue;
+    }
+
     if (pt.actionType === 'blind') {
       streetContrib.set(pt.actorId, actorContribBefore + pt.amountAdded);
       streetCurrentBet = Math.max(streetCurrentBet, actorContribBefore + pt.amountAdded);

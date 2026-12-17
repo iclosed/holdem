@@ -31,6 +31,7 @@ import type {
   PlayerNudgeEvent,
   RoomSummary,
   ServerWsMessage,
+  TournamentConfig,
 } from "./shared/types";
 import type { BotChatConfigRequest } from "./components/TableChatPanel";
 import { type ChipActionKind, soundFx } from "./utils/soundFx";
@@ -613,7 +614,9 @@ export default function App() {
     if (newEvents.length === 0) return;
 
     // Prioritize player actions (call / bet / raise / allin); blinds play softly when starting a hand
-    const actionable = newEvents.filter((ev) => ev.actionType !== "blind");
+    const actionable = newEvents.filter(
+      (ev) => ev.actionType !== "blind" && ev.actionType !== "ante",
+    );
     const eventsToPlay =
       actionable.length > 0 ? actionable : newEvents.slice(-1);
     const use3DTable = isDesktop && !webglFailed;
@@ -852,6 +855,8 @@ export default function App() {
       turnTimeoutSec: number;
       allowRebuy?: boolean;
       botAutoReveal?: boolean;
+      roomMode?: "cash" | "tournament";
+      tournament?: TournamentConfig;
     }): Promise<RoomSummary | null> => {
       try {
         const res = await fetch(getApiUrl("/api/rooms"), {

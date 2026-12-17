@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Plus,
+  Trophy,
   Trash2,
   Users,
   X,
@@ -12,8 +13,21 @@ import type {
   EquippedAchievementPref,
 } from '../shared/achievements';
 import { sanitizeAvatar } from '../shared/avatarUtils';
+import {
+  createDefaultTournamentConfig,
+  getLateRegCloseLevel,
+  regenerateTournamentBlindLevels,
+  sanitizeTournamentConfig,
+  type TournamentPreset,
+} from '../shared/tournament';
 import { resolvePlayerAvatarProfile, type RankTier } from '../shared/playerProfile';
-import type { LeaderboardEntry, RoomSummary } from '../shared/types';
+import type {
+  LeaderboardEntry,
+  RoomMode,
+  RoomSummary,
+  TournamentBlindLevel,
+  TournamentConfig,
+} from '../shared/types';
 import { useAuth } from '../context/AuthContext';
 import type { PersonalCenterTab } from './PersonalCenterModal';
 import { PlayerAvatar } from './PlayerAvatar';
@@ -42,6 +56,8 @@ interface TitleScreenProps {
     turnTimeoutSec: number;
     allowRebuy?: boolean;
     botAutoReveal?: boolean;
+    roomMode?: RoomMode;
+    tournament?: TournamentConfig;
   }) => Promise<RoomSummary | null>;
   onDeleteRoom: (roomId: string) => Promise<void> | void;
   onOpenPersonalCenter: (tab?: PersonalCenterTab) => void;
@@ -66,6 +82,15 @@ const TURN_TIMER_PRESETS = [
   { label: '120s', sec: 120 },
   { label: '不限时', sec: 0 },
 ] as const;
+
+const DEFAULT_TOURNAMENT_CONFIG = createDefaultTournamentConfig();
+
+const TOURNAMENT_PRESETS: Array<{ id: TournamentPreset; label: string }> = [
+  { id: 'standard', label: '标准' },
+  { id: 'turbo', label: '快速' },
+  { id: 'slow', label: '慢速' },
+  { id: 'ten-levels', label: '推荐·10级' },
+];
 
 const RANK_TIER_TEXT_CLASS: Record<RankTier, string> = {
   bronze: 'text-[#C8946D]',
@@ -115,6 +140,38 @@ export function TitleScreen({
   const [allowRebuy, setAllowRebuy] = useState<boolean>(true);
   const [botAutoReveal, setBotAutoReveal] = useState<boolean>(false);
   const [creating, setCreating] = useState(false);
+  const [roomType, setRoomType] = useState<RoomMode>('cash');
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const [tBuyIn, setTBuyIn] = useState<number>(DEFAULT_TOURNAMENT_CONFIG.buyIn);
+  const [tDuration, setTDuration] = useState<number>(
+    DEFAULT_TOURNAMENT_CONFIG.durationMinutes
+  );
+  const [tMinPlayers, setTMinPlayers] = useState<number>(
+    DEFAULT_TOURNAMENT_CONFIG.minPlayers
+  );
+  const [tMaxPlayers, setTMaxPlayers] = useState<number>(
+    DEFAULT_TOURNAMENT_CONFIG.maxPlayers
+  );
+  const [tBlindMode, setTBlindMode] = useState<'time' | 'hands'>(
+    DEFAULT_TOURNAMENT_CONFIG.blindMode
+  );
+  const [tLevelDuration, setTLevelDuration] = useState<number>(
+    DEFAULT_TOURNAMENT_CONFIG.levelDurationMinutes
+  );
+  const [tHandsPerLevel, setTHandsPerLevel] = useState<number>(
+    DEFAULT_TOURNAMENT_CONFIG.handsPerLevel
+  );
+  const [tMaxRebuys, setTMaxRebuys] = useState<number>(
+    DEFAULT_TOURNAMENT_CONFIG.maxRebuys
+  );
+  const [tAllowLateReg, setTAllowLateReg] = useState<boolean>(
+    DEFAULT_TOURNAMENT_CONFIG.allowLateRegistration
+  );
+  const [tLevels, setTLevels] = useState<TournamentBlindLevel[]>(
+    DEFAULT_TOURNAMENT_CONFIG.blindLevels
+  );
+  const [tPreset, setTPreset] = useState<TournamentPreset | 'custom'>('standard');
 
   const avatar = sanitizeAvatar(initialAvatar);
 
@@ -175,9 +232,136 @@ export function TitleScreen({
     openSeatModalForRoom(cleanCode);
   };
 
+  const applyTournamentPacing = (patch: {
+    buyIn?: number;
+    durationMinutes?: number;
+    blindMode?: 'time' | 'hands';
+    levelDurationMinutes?: number;
+    handsPerLevel?: number;
+  }) => {
+    const next = {
+      buyIn: patch.buyIn ?? tBuyIn,
+      durationMinutes: patch.durationMinutes ?? tDuration,
+      blindMode: patch.blindMode ?? tBlindMode,
+      levelDurationMinutes: patch.levelDurationMinutes ?? tLevelDuration,
+      handsPerLevel: patch.handsPerLevel ?? tHandsPerLevel,
+    };
+    if (patch.buyIn !== undefined) setTBuyIn(patch.buyIn);
+    if (patch.durationMinutes !== undefined) setTDuration(patch.durationMinutes);
+    if (patch.blindMode !== undefined) setTBlindMode(patch.blindMode);
+    if (patch.levelDurationMinutes !== undefined) {
+      setTLevelDuration(patch.levelDurationMinutes);
+    }
+    if (patch.handsPerLevel !== undefined) {
+      setTHandsPerLevel(patch.handsPerLevel);
+    }
+    setTLevels(
+      regenerateTournamentBlindLevels(
+        next,
+        tPreset === 'custom' ? 'standard' : tPreset
+      )
+    );
+  };
+
+  const applyTournamentPreset = (preset: TournamentPreset) => {
+    setTPreset(preset);
+    setTLevels(
+      regenerateTournamentBlindLevels(
+        {
+          buyIn: tBuyIn,
+          durationMinutes: tDuration,
+          blindMode: tBlindMode,
+          levelDurationMinutes: tLevelDuration,
+          handsPerLevel: tHandsPerLevel,
+        },
+        preset
+      )
+    );
+  };
+
+  const updateTournamentLevel = (
+    index: number,
+    patch: Partial<TournamentBlindLevel>
+  ) => {
+    setTPreset('custom');
+    setTLevels((levels) =>
+      levels.map((level, i) =>
+        i === index ? { ...level, ...patch } : level
+      )
+    );
+  };
+
+  const addTournamentLevel = () => {
+    setTPreset('custom');
+    setTLevels((levels) => {
+      if (levels.length >= 30) return levels;
+      const last = levels[levels.length - 1];
+      const nextSb = Math.max(1, Math.round(last.smallBlind * 1.3));
+      const nextBb = Math.max(nextSb + 1, Math.round(last.bigBlind * 1.3));
+      return [
+        ...levels,
+        {
+          smallBlind: nextSb,
+          bigBlind: nextBb,
+          ante: Math.max(last.ante, Math.floor(nextSb / 4)),
+        },
+      ];
+    });
+  };
+
+  const removeTournamentLevel = (index: number) => {
+    if (tLevels.length <= 2) return;
+    setTPreset('custom');
+    setTLevels((levels) => levels.filter((_, i) => i !== index));
+  };
+
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (creating) return;
+    setCreateError(null);
+
+    if (roomType === 'tournament') {
+      const parsed = sanitizeTournamentConfig({
+        buyIn: tBuyIn,
+        durationMinutes: tDuration,
+        minPlayers: tMinPlayers,
+        maxPlayers: tMaxPlayers,
+        blindMode: tBlindMode,
+        levelDurationMinutes: tLevelDuration,
+        handsPerLevel: tHandsPerLevel,
+        maxRebuys: tMaxRebuys,
+        allowLateRegistration: tAllowLateReg,
+        blindLevels: tLevels,
+      });
+      if (!parsed.ok) {
+        setCreateError(parsed.error);
+        return;
+      }
+      const config = parsed.config;
+      setCreating(true);
+      try {
+        const created = await onCreateRoom({
+          tableName: newTableName.trim(),
+          smallBlind: config.blindLevels[0].smallBlind,
+          bigBlind: config.blindLevels[0].bigBlind,
+          startingChips: config.buyIn,
+          turnTimeoutSec: 30,
+          allowRebuy: config.maxRebuys > 0,
+          botAutoReveal: false,
+          roomMode: 'tournament',
+          tournament: config,
+        });
+        if (created) {
+          setNewTableName('');
+          setCreateOpen(false);
+          openSeatModalForRoom(created.roomId, created.tableName);
+        }
+      } finally {
+        setCreating(false);
+      }
+      return;
+    }
+
     const sb = Math.max(1, Math.min(5000, Math.floor(Number(customSb) || 10)));
     const bb = Math.max(sb + 1, Math.min(10000, Math.floor(Number(customBb) || sb * 2)));
     setCreating(true);
@@ -196,6 +380,7 @@ export function TitleScreen({
         turnTimeoutSec: safeTurnTimeout,
         allowRebuy,
         botAutoReveal,
+        roomMode: 'cash',
       });
       if (created) {
         setNewTableName('');
@@ -209,7 +394,7 @@ export function TitleScreen({
     }
   };
 
-  const displayError = authError || errorMessage;
+  const displayError = createError || authError || errorMessage;
 
   return (
     <main
@@ -447,6 +632,41 @@ export function TitleScreen({
 
               <div>
                 <span className="block text-[11px] font-medium text-[#A1ABA6] mb-1.5">
+                  房间类型
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="room-type-cash-btn"
+                    onClick={() => setRoomType('cash')}
+                    className={`touch-manipulation h-9 rounded border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                      roomType === 'cash'
+                        ? 'border-[#D4A853] bg-[#D4A853]/18 text-[#F5E4B8]'
+                        : 'border-white/[0.1] bg-[#080A0B] text-[#949E99] hover:text-white'
+                    }`}
+                  >
+                    现金局
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="room-type-tournament-btn"
+                    onClick={() => setRoomType('tournament')}
+                    className={`touch-manipulation inline-flex h-9 items-center justify-center gap-1.5 rounded border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                      roomType === 'tournament'
+                        ? 'border-[#D4A853] bg-[#D4A853]/18 text-[#F5E4B8]'
+                        : 'border-white/[0.1] bg-[#080A0B] text-[#949E99] hover:text-white'
+                    }`}
+                  >
+                    <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>锦标赛（MTT）</span>
+                  </button>
+                </div>
+              </div>
+
+              {roomType === 'cash' && (
+                <>
+              <div>
+                <span className="block text-[11px] font-medium text-[#A1ABA6] mb-1.5">
                   盲注级别
                 </span>
                 <div className="grid grid-cols-4 gap-1.5">
@@ -649,6 +869,320 @@ export function TitleScreen({
                   </span>
                 </span>
               </label>
+                </>
+              )}
+
+              {roomType === 'tournament' && (
+                <>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="rounded border border-white/[0.1] bg-[#080A0B] px-3 py-2">
+                      <span className="block text-[11px] text-[#8E9893]">
+                        固定买入（初始筹码）
+                      </span>
+                      <input
+                        id="tournament-buyin-input"
+                        data-testid="tournament-buyin-input"
+                        type="number"
+                        min={100}
+                        max={200000}
+                        step={100}
+                        value={tBuyIn}
+                        onChange={(e) =>
+                          applyTournamentPacing({
+                            buyIn: Number(e.target.value),
+                          })
+                        }
+                        className="font-mono-num mt-1 h-7 w-full bg-transparent text-sm font-semibold text-[#E8CF96] focus:outline-none"
+                      />
+                    </label>
+                    <label className="rounded border border-white/[0.1] bg-[#080A0B] px-3 py-2">
+                      <span className="block text-[11px] text-[#8E9893]">
+                        整场比赛总时长（分钟）
+                      </span>
+                      <input
+                        id="tournament-duration-input"
+                        data-testid="tournament-duration-input"
+                        type="number"
+                        min={5}
+                        max={600}
+                        value={tDuration}
+                        onChange={(e) =>
+                          applyTournamentPacing({
+                            durationMinutes: Number(e.target.value),
+                          })
+                        }
+                        className="font-mono-num mt-1 h-7 w-full bg-transparent text-sm font-semibold text-[#F3F1EC] focus:outline-none"
+                      />
+                    </label>
+                    <label className="rounded border border-white/[0.1] bg-[#080A0B] px-3 py-2">
+                      <span className="block text-[11px] text-[#8E9893]">
+                        最少开赛人数
+                      </span>
+                      <input
+                        id="tournament-min-players-input"
+                        data-testid="tournament-min-players-input"
+                        type="number"
+                        min={2}
+                        max={22}
+                        value={tMinPlayers}
+                        onChange={(e) =>
+                          setTMinPlayers(Number(e.target.value))
+                        }
+                        className="font-mono-num mt-1 h-7 w-full bg-transparent text-sm font-semibold text-[#F3F1EC] focus:outline-none"
+                      />
+                    </label>
+                    <label className="rounded border border-white/[0.1] bg-[#080A0B] px-3 py-2">
+                      <span className="block text-[11px] text-[#8E9893]">
+                        参赛人数上限
+                      </span>
+                      <input
+                        id="tournament-max-players-input"
+                        data-testid="tournament-max-players-input"
+                        type="number"
+                        min={2}
+                        max={22}
+                        value={tMaxPlayers}
+                        onChange={(e) =>
+                          setTMaxPlayers(Number(e.target.value))
+                        }
+                        className="font-mono-num mt-1 h-7 w-full bg-transparent text-sm font-semibold text-[#F3F1EC] focus:outline-none"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="rounded border border-white/[0.1] bg-[#080A0B]/70 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[#A1ABA6]">
+                        升盲方式
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="tournament-blind-mode-time"
+                          onClick={() =>
+                            applyTournamentPacing({ blindMode: 'time' })
+                          }
+                          className={`touch-manipulation h-8 rounded border px-4 text-xs font-semibold transition-colors cursor-pointer ${
+                            tBlindMode === 'time'
+                              ? 'border-[#D4A853] bg-[#D4A853]/18 text-[#F5E4B8]'
+                              : 'border-white/[0.1] bg-[#0C0F11] text-[#949E99] hover:text-white'
+                          }`}
+                        >
+                          按时间
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="tournament-blind-mode-hands"
+                          onClick={() =>
+                            applyTournamentPacing({ blindMode: 'hands' })
+                          }
+                          className={`touch-manipulation h-8 rounded border px-4 text-xs font-semibold transition-colors cursor-pointer ${
+                            tBlindMode === 'hands'
+                              ? 'border-[#D4A853] bg-[#D4A853]/18 text-[#F5E4B8]'
+                              : 'border-white/[0.1] bg-[#0C0F11] text-[#949E99] hover:text-white'
+                          }`}
+                        >
+                          按手数
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mt-2 flex items-center justify-between gap-3">
+                      <span className="text-[11px] text-[#8E9893]">
+                        {tBlindMode === 'time'
+                          ? '每级盲注时长（分钟）'
+                          : '每级盲注手数'}
+                      </span>
+                      <input
+                        id="tournament-level-pace-input"
+                        type="number"
+                        min={1}
+                        max={tBlindMode === 'time' ? 60 : 50}
+                        aria-label={
+                          tBlindMode === 'time'
+                            ? '每级盲注时长（分钟）'
+                            : '每级盲注手数'
+                        }
+                        value={
+                          tBlindMode === 'time'
+                            ? tLevelDuration
+                            : tHandsPerLevel
+                        }
+                        onChange={(e) => {
+                          const value = Number(e.target.value);
+                          if (tBlindMode === 'time') {
+                            applyTournamentPacing({
+                              levelDurationMinutes: value,
+                            });
+                          } else {
+                            applyTournamentPacing({ handsPerLevel: value });
+                          }
+                        }}
+                        className="font-mono-num h-8 w-20 rounded border border-white/[0.12] bg-[#080A0B] px-2 text-center text-xs text-[#F3F1EC] focus:border-[#D4A853] focus:outline-none"
+                      />
+                    </div>
+                    <p className="mt-2 text-[10px] leading-relaxed text-[#7D8782]">
+                      修改买入筹码、总时长或升盲节奏时，会自动按“起始约100BB、终局约10BB”重新生成推荐盲注级别；也可手动选择预设或编辑级别列表
+                    </p>
+                  </div>
+
+                  <div className="rounded border border-white/[0.1] bg-[#080A0B]/70 p-3">
+                    <div className="text-[11px] font-medium text-[#A1ABA6]">
+                      盲注级别列表（前注为每人前注，可填 0 表示无）
+                    </div>
+                    <div className="mt-2 grid grid-cols-4 gap-1.5">
+                      {TOURNAMENT_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => applyTournamentPreset(preset.id)}
+                          className={`touch-manipulation h-8 rounded border text-xs font-semibold transition-colors cursor-pointer ${
+                            tPreset === preset.id
+                              ? 'border-[#D4A853] bg-[#D4A853]/18 text-[#F5E4B8]'
+                              : 'border-white/[0.1] bg-[#0C0F11] text-[#949E99] hover:text-white'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="tournament-regenerate-levels-btn"
+                      onClick={() =>
+                        applyTournamentPreset(
+                          tPreset === 'custom' ? 'standard' : tPreset
+                        )
+                      }
+                      className="touch-manipulation mt-2 h-8 w-full rounded border border-[#4E7C95]/45 bg-[#0B1418] text-[11px] font-semibold text-[#A9D4E8] hover:border-[#6FA8C4] hover:text-white transition-colors cursor-pointer"
+                    >
+                      按当前买入/时长重新生成推荐级别
+                    </button>
+
+                    <div className="mt-2 max-h-56 overflow-y-auto pr-1">
+                      <div className="space-y-1.5">
+                        {tLevels.map((level, index) => (
+                          <div
+                            key={index}
+                            className="flex items-center gap-1.5"
+                          >
+                            <span className="w-12 shrink-0 text-[11px] text-[#9AA5A0]">
+                              第{index + 1}级
+                            </span>
+                            <input
+                              type="number"
+                              min={1}
+                              aria-label={`第 ${index + 1} 级小盲`}
+                              value={level.smallBlind}
+                              onChange={(e) =>
+                                updateTournamentLevel(index, {
+                                  smallBlind: Number(e.target.value),
+                                })
+                              }
+                              className="font-mono-num h-8 min-w-0 flex-1 rounded border border-white/[0.12] bg-[#080A0B] px-1 text-center text-xs text-[#F3F1EC] focus:border-[#D4A853] focus:outline-none"
+                            />
+                            <span className="text-[11px] text-[#66706B]">/</span>
+                            <input
+                              type="number"
+                              min={2}
+                              aria-label={`第 ${index + 1} 级大盲`}
+                              value={level.bigBlind}
+                              onChange={(e) =>
+                                updateTournamentLevel(index, {
+                                  bigBlind: Number(e.target.value),
+                                })
+                              }
+                              className="font-mono-num h-8 min-w-0 flex-1 rounded border border-white/[0.12] bg-[#080A0B] px-1 text-center text-xs text-[#E8CF96] focus:border-[#D4A853] focus:outline-none"
+                            />
+                            <span className="w-7 shrink-0 text-right text-[10px] text-[#7D8782]">
+                              前注
+                            </span>
+                            <input
+                              type="number"
+                              min={0}
+                              aria-label={`第 ${index + 1} 级前注`}
+                              value={level.ante}
+                              onChange={(e) =>
+                                updateTournamentLevel(index, {
+                                  ante: Number(e.target.value),
+                                })
+                              }
+                              className="font-mono-num h-8 w-14 shrink-0 rounded border border-white/[0.12] bg-[#080A0B] px-1 text-center text-xs text-[#C8D0CC] focus:border-[#D4A853] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              aria-label={`删除第 ${index + 1} 级`}
+                              title="删除该级别"
+                              disabled={tLevels.length <= 2}
+                              onClick={() => removeTournamentLevel(index)}
+                              className="flex h-8 w-6 shrink-0 items-center justify-center text-[#6F7A75] hover:text-[#FCA5A5] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="tournament-add-level-btn"
+                      onClick={addTournamentLevel}
+                      disabled={tLevels.length >= 30}
+                      className="touch-manipulation mt-2 h-8 w-full rounded border border-dashed border-white/[0.16] text-[11px] font-medium text-[#A1ABA6] hover:border-white/[0.35] hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
+                    >
+                      + 添加一级
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded border border-white/[0.1] bg-[#080A0B]/70 px-3 py-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[#E8EDE9]">
+                        最多补码次数
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-[#7D8782]">
+                        开赛后前 20% 级别为补码与迟到报名共用截止窗口（当前至第{' '}
+                        {getLateRegCloseLevel(tLevels.length)} 级结束）
+                      </div>
+                    </div>
+                    <input
+                      id="tournament-max-rebuys-input"
+                      data-testid="tournament-max-rebuys-input"
+                      type="number"
+                      min={0}
+                      max={20}
+                      value={tMaxRebuys}
+                      onChange={(e) => setTMaxRebuys(Number(e.target.value))}
+                      className="font-mono-num h-8 w-20 shrink-0 rounded border border-white/[0.12] bg-[#080A0B] px-2 text-center text-xs text-[#F3F1EC] focus:border-[#D4A853] focus:outline-none"
+                    />
+                  </div>
+
+                  <label
+                    htmlFor="tournament-late-reg-checkbox"
+                    className="flex items-start gap-2.5 rounded border border-white/[0.08] bg-[#080A0B]/70 px-3 py-2.5 cursor-pointer hover:border-white/[0.16] transition-colors select-none"
+                  >
+                    <input
+                      id="tournament-late-reg-checkbox"
+                      data-testid="tournament-late-reg-checkbox"
+                      type="checkbox"
+                      checked={tAllowLateReg}
+                      onChange={(e) => setTAllowLateReg(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-white/25 bg-[#101416] accent-[#D4A853] cursor-pointer"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-medium text-[#E8EDE9]">
+                        允许开赛后进入
+                      </span>
+                      <span className="mt-0.5 block text-[11px] text-[#838D88]">
+                        与补码共用同一截止窗口；关闭则开赛后禁止入场
+                      </span>
+                    </span>
+                  </label>
+
+                  <p className="text-[10px] leading-relaxed text-[#7D8782]">
+                    锦标赛无报名阶段：全体进房后由房主统一开赛；连续 3
+                    次超时或主动离开判负淘汰；机器人不参与锦标赛
+                  </p>
+                </>
+              )}
 
               <button
                 type="submit"
@@ -692,6 +1226,11 @@ export function TitleScreen({
                       <span className="font-mono-num shrink-0 text-xs font-bold text-[#D4A853]">
                         {room.roomId}
                       </span>
+                      {room.roomMode === 'tournament' && (
+                        <span className="shrink-0 rounded border border-[#D4A853]/35 bg-[#D4A853]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#E8CF96]">
+                          锦标赛
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#8D9792]">
                       <span className="font-mono-num">
@@ -702,34 +1241,63 @@ export function TitleScreen({
                         初始 {room.startingChips.toLocaleString()}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span
-                        className={`font-mono-num ${
-                          room.turnTimeoutSec === 0 ? 'text-[#8CC9AA]' : ''
-                        }`}
-                      >
-                        {room.turnTimeoutSec === 0 ? '不限时' : `${room.turnTimeoutSec ?? 30}s`}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className={
-                          room.allowRebuy === false ? 'text-[#F59E0B] font-medium' : 'text-[#8D9792]'
-                        }
-                      >
-                        {room.allowRebuy === false ? '禁补码' : '可补码'}
-                      </span>
-                      {room.botAutoReveal && (
+                      {room.tournament ? (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="text-[#8CC9AA] font-medium">AI亮牌</span>
+                          <span className="font-mono-num">
+                            第 {room.tournament.currentLevel}/{room.tournament.levelCount} 级
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {room.tournament.status === 'waiting'
+                              ? '等待开赛'
+                              : room.tournament.status === 'running'
+                                ? '进行中'
+                                : '已结束'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={`font-mono-num ${
+                              room.turnTimeoutSec === 0 ? 'text-[#8CC9AA]' : ''
+                            }`}
+                          >
+                            {room.turnTimeoutSec === 0
+                              ? '不限时'
+                              : `${room.turnTimeoutSec ?? 30}s`}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={
+                              room.allowRebuy === false
+                                ? 'text-[#F59E0B] font-medium'
+                                : 'text-[#8D9792]'
+                            }
+                          >
+                            {room.allowRebuy === false ? '禁补码' : '可补码'}
+                          </span>
+                          {room.botAutoReveal && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-[#8CC9AA] font-medium">AI亮牌</span>
+                            </>
+                          )}
                         </>
                       )}
                       <span aria-hidden="true">·</span>
                       <span className="inline-flex items-center gap-1 font-mono-num text-[#B5BEB9]">
                         <Users className="h-3 w-3" aria-hidden="true" />
-                        {room.playerCount}人
+                        {room.playerCount}
+                        {room.tournament ? `/${room.tournament.maxPlayers}` : ''}人
                       </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{room.phase === 'waiting' ? '等待开局' : '对局中'}</span>
+                      {!room.tournament && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{room.phase === 'waiting' ? '等待开局' : '对局中'}</span>
+                        </>
+                      )}
                     </div>
                   </button>
 

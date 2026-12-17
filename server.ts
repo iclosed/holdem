@@ -80,15 +80,25 @@ import {
   type PlayerBehaviorStats,
   type SessionPatternTag,
 } from "./src/shared/playerInsights";
+import {
+  getLateRegCloseLevel,
+  isLateEntryWindowOpen,
+  isRebuyWindowOpen,
+  sanitizeTournamentConfig,
+} from "./src/shared/tournament";
 import type {
   BotChatStatus,
   ChatMessage,
   ClientWsMessage,
   HandCategory,
   PlayerNudgeEvent,
+  RoomMode,
   RoomSummary,
   ServerWsMessage,
   TableState,
+  TournamentConfig,
+  TournamentStatus,
+  TournamentView,
 } from "./src/shared/types";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -111,6 +121,8 @@ const ALLOWED_CORS_ORIGINS =
 const MAX_CUSTOM_ROOMS = 60;
 const EMPTY_ROOM_IDLE_TTL_MS = 30 * 60 * 1000;
 const AFK_MAX_CONSECUTIVE_TIMEOUTS = 3;
+/** How long a busted player may wait before deciding to rebuy / re-enter. */
+const TOURNAMENT_REENTRY_GRACE_MS = 60 * 1000;
 const SERVER_STARTED_AT = Date.now();
 
 const BOT_NAMES = [
@@ -132,11 +144,34 @@ interface DepartedHandContributor {
   handNumber: number;
 }
 
+interface TournamentRuntime {
+  config: TournamentConfig;
+  status: TournamentStatus;
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** 1-based blind level; 1 before the first hand. */
+  currentLevel: number;
+  levelStartedAt: number | null;
+  handsAtLevelStart: number;
+  /** Total paid entries (initial seats + re-entries + late entries). */
+  entries: number;
+  /** playerId -> number of rebuys / re-entries used. */
+  rebuys: Map<string, number>;
+  eliminatedIds: Set<string>;
+  eliminatedUids: Set<string>;
+  /** playerId -> deadline to decide about a re-entry after busting with chips = 0. */
+  reentryDeadlines: Map<string, number>;
+  championId: string | null;
+  championName: string | null;
+}
+
 interface RoomContext {
   tableName: string;
   createdAt: number;
   lastActivityAt: number;
   isDefault: boolean;
+  mode: RoomMode;
+  tournament: TournamentRuntime | null;
   creatorId: string | null;
   creatorSecret: string | null;
   state: TableState;
@@ -283,6 +318,8 @@ function ensureDefaultClubRoom(): RoomContext {
       createdAt: now,
       lastActivityAt: now,
       isDefault: true,
+      mode: "cash",
+      tournament: null,
       creatorId: null,
       creatorSecret: null,
       state: createTableState(
@@ -326,6 +363,8 @@ function createCustomRoom(params: {
   turnTimeoutSec?: number;
   allowRebuy?: boolean;
   botAutoReveal?: boolean;
+  roomMode?: RoomMode;
+  tournament?: TournamentConfig;
   creatorId?: string | null;
   creatorSecret?: string | null;
 }): { ok: true; ctx: RoomContext } | { ok: false; error: string } {
@@ -354,34 +393,86 @@ function createCustomRoom(params: {
     }
   }
 
-  const sb = Math.max(
-    1,
-    Math.min(
-      5000,
-      Math.floor(Number(params.smallBlind) || DEFAULT_SMALL_BLIND),
-    ),
-  );
-  const rawBb = Math.floor(Number(params.bigBlind) || sb * 2);
-  const bb = Math.max(sb + 1, Math.min(10000, rawBb));
-  const startingChips = Math.max(
-    bb * 10,
-    Math.min(
-      200_000,
-      Math.floor(Number(params.startingChips) || STARTING_CHIPS),
-    ),
-  );
+  const mode: RoomMode = params.roomMode === "tournament" ? "tournament" : "cash";
+  let tournamentConfig: TournamentConfig | null = null;
+  if (mode === "tournament") {
+    const parsed = sanitizeTournamentConfig(params.tournament);
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error };
+    }
+    tournamentConfig = parsed.config;
+  }
+
+  let sb: number;
+  let bb: number;
+  let startingChips: number;
+  let ante = 0;
+  let allowedRebuy: boolean;
+  if (tournamentConfig) {
+    const firstLevel = tournamentConfig.blindLevels[0];
+    sb = firstLevel.smallBlind;
+    bb = firstLevel.bigBlind;
+    ante = firstLevel.ante;
+    startingChips = tournamentConfig.buyIn;
+    allowedRebuy = tournamentConfig.maxRebuys > 0;
+  } else {
+    sb = Math.max(
+      1,
+      Math.min(
+        5000,
+        Math.floor(Number(params.smallBlind) || DEFAULT_SMALL_BLIND),
+      ),
+    );
+    const rawBb = Math.floor(Number(params.bigBlind) || sb * 2);
+    bb = Math.max(sb + 1, Math.min(10000, rawBb));
+    startingChips = Math.max(
+      bb * 10,
+      Math.min(
+        200_000,
+        Math.floor(Number(params.startingChips) || STARTING_CHIPS),
+      ),
+    );
+    allowedRebuy = params.allowRebuy !== false;
+  }
   const cleanName =
     (params.tableName ?? "").trim().slice(0, 24) || `牌桌 ${id}`;
   const hasServerKey = Boolean(process.env.DEEPSEEK_API_KEY?.trim());
   const cleanCreatorId = params.creatorId?.trim().slice(0, 48) || null;
   const cleanCreatorSecret = params.creatorSecret?.trim().slice(0, 64) || null;
   const now = Date.now();
+  const requestedTurnTimeout =
+    typeof params.turnTimeoutSec === "number" ? params.turnTimeoutSec : undefined;
+  const turnTimeoutSec =
+    tournamentConfig && (!requestedTurnTimeout || requestedTurnTimeout <= 0)
+      ? 30
+      : requestedTurnTimeout;
+
+  const tournament: TournamentRuntime | null = tournamentConfig
+    ? {
+        config: tournamentConfig,
+        status: "waiting",
+        startedAt: null,
+        finishedAt: null,
+        currentLevel: 1,
+        levelStartedAt: null,
+        handsAtLevelStart: 0,
+        entries: 0,
+        rebuys: new Map(),
+        eliminatedIds: new Set(),
+        eliminatedUids: new Set(),
+        reentryDeadlines: new Map(),
+        championId: null,
+        championName: null,
+      }
+    : null;
 
   const ctx: RoomContext = {
     tableName: cleanName,
     createdAt: now,
     lastActivityAt: now,
     isDefault: id === "CLUB01",
+    mode,
+    tournament,
     creatorId: cleanCreatorId && cleanCreatorSecret ? cleanCreatorId : null,
     creatorSecret:
       cleanCreatorId && cleanCreatorSecret ? cleanCreatorSecret : null,
@@ -390,11 +481,11 @@ function createCustomRoom(params: {
       sb,
       bb,
       startingChips,
-      typeof params.turnTimeoutSec === "number"
-        ? params.turnTimeoutSec
-        : undefined,
-      params.allowRebuy !== false,
-      Boolean(params.botAutoReveal),
+      turnTimeoutSec,
+      allowedRebuy,
+      tournamentConfig ? false : Boolean(params.botAutoReveal),
+      ante,
+      mode,
     ),
     chatHistory: [],
     seatSecrets: new Map(),
@@ -417,6 +508,327 @@ function createCustomRoom(params: {
   };
   rooms.set(id, ctx);
   return { ok: true, ctx };
+}
+
+function pushTournamentLog(ctx: RoomContext, message: string): void {
+  ctx.state.actionLog.unshift(message);
+  if (ctx.state.actionLog.length > 24) {
+    ctx.state.actionLog.length = 24;
+  }
+}
+
+function isTournamentRebuyWindow(ctx: RoomContext): boolean {
+  const t = ctx.tournament;
+  if (!t || t.status !== "running") return false;
+  return isRebuyWindowOpen(t.config, t.currentLevel);
+}
+
+function applyTournamentBlindLevel(
+  ctx: RoomContext,
+  levelNumber: number,
+  now: number,
+): void {
+  const t = ctx.tournament;
+  if (!t) return;
+  const levels = t.config.blindLevels;
+  const index = Math.max(0, Math.min(levels.length - 1, levelNumber - 1));
+  const level = levels[index];
+  t.currentLevel = index + 1;
+  t.levelStartedAt = now;
+  t.handsAtLevelStart = ctx.state.handNumber;
+  ctx.state.smallBlind = level.smallBlind;
+  ctx.state.bigBlind = level.bigBlind;
+  ctx.state.ante = level.ante;
+  ctx.state.minRaise = level.bigBlind;
+  ctx.state.pendingBlinds = null;
+}
+
+function maybeAdvanceTournamentLevel(ctx: RoomContext, now: number): boolean {
+  const t = ctx.tournament;
+  if (!t || t.status !== "running") return false;
+  const { state } = ctx;
+  // Blinds only move between hands so the current hand always finishes at its
+  // original level.
+  if (state.phase !== "waiting" && state.phase !== "showdown") return false;
+  const maxLevel = t.config.blindLevels.length;
+  if (t.currentLevel >= maxLevel) return false;
+
+  let shouldAdvance = false;
+  if (t.config.blindMode === "time") {
+    if (t.levelStartedAt === null) {
+      t.levelStartedAt = now;
+      return false;
+    }
+    shouldAdvance =
+      now >=
+      t.levelStartedAt + t.config.levelDurationMinutes * 60 * 1000;
+  } else {
+    shouldAdvance =
+      state.handNumber - t.handsAtLevelStart >= t.config.handsPerLevel;
+  }
+  if (!shouldAdvance) return false;
+
+  applyTournamentBlindLevel(ctx, t.currentLevel + 1, now);
+  pushTournamentLog(
+    ctx,
+    `盲注级别升至第 ${t.currentLevel}/${maxLevel} 级（${state.smallBlind}/${state.bigBlind}${
+      state.ante > 0 ? `，前注 ${state.ante}` : ""
+    }）`,
+  );
+  return true;
+}
+
+function eliminateTournamentPlayer(
+  ctx: RoomContext,
+  playerId: string,
+  reason: string,
+): void {
+  const t = ctx.tournament;
+  const player = ctx.state.players.find((p) => p.id === playerId);
+  if (!t || !player || player.isBot) return;
+  const uid = ctx.playerUids.get(playerId) ?? null;
+  t.eliminatedIds.add(playerId);
+  if (uid) t.eliminatedUids.add(uid);
+  t.reentryDeadlines.delete(playerId);
+  pushTournamentLog(ctx, `${player.name} ${reason}`);
+  recordMidHandDeparture(ctx, playerId);
+  removePlayerFromTable(ctx.state, playerId);
+  ctx.playerUids.delete(playerId);
+  ctx.consecutiveTimeouts.delete(playerId);
+  ctx.opponentProfiler.resetPlayer(playerId);
+}
+
+function assignTournamentBustedPlayers(ctx: RoomContext, now: number): boolean {
+  const t = ctx.tournament;
+  if (!t || t.status !== "running") return false;
+  const windowOpen = isTournamentRebuyWindow(ctx);
+  let changed = false;
+  for (const player of [...ctx.state.players]) {
+    if (player.isBot || player.chips > 0) continue;
+    const used = t.rebuys.get(player.id) ?? 0;
+    const canRebuy = windowOpen && used < t.config.maxRebuys;
+    if (canRebuy) {
+      if (!t.reentryDeadlines.has(player.id)) {
+        t.reentryDeadlines.set(
+          player.id,
+          now + TOURNAMENT_REENTRY_GRACE_MS,
+        );
+        changed = true;
+      }
+    } else {
+      eliminateTournamentPlayer(ctx, player.id, "筹码耗尽，出局");
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function expireTournamentReentries(ctx: RoomContext, now: number): boolean {
+  const t = ctx.tournament;
+  if (!t || t.status !== "running") return false;
+  let changed = false;
+  for (const [playerId, deadline] of [...t.reentryDeadlines.entries()]) {
+    if (deadline > now) continue;
+    const player = ctx.state.players.find((p) => p.id === playerId);
+    if (!player || player.chips > 0) {
+      t.reentryDeadlines.delete(playerId);
+      continue;
+    }
+    eliminateTournamentPlayer(ctx, playerId, "补码时限已过，出局");
+    changed = true;
+  }
+  return changed;
+}
+
+function finishTournamentIfDecided(ctx: RoomContext, now: number): boolean {
+  const t = ctx.tournament;
+  if (!t || t.status !== "running") return false;
+  const { state } = ctx;
+  if (state.phase !== "waiting" && state.phase !== "showdown") return false;
+
+  const humans = state.players.filter((p) => !p.isBot);
+  const active = humans.filter((p) => p.chips > 0);
+  const windowOpen = isTournamentRebuyWindow(ctx);
+  const pendingReentry = humans.filter(
+    (p) =>
+      p.chips <= 0 &&
+      windowOpen &&
+      (t.rebuys.get(p.id) ?? 0) < t.config.maxRebuys &&
+      (t.reentryDeadlines.get(p.id) ?? 0) > now,
+  );
+  if (active.length > 1) return false;
+  if (pendingReentry.length > 0) return false;
+
+  for (const player of [...humans]) {
+    if (player.chips <= 0) {
+      eliminateTournamentPlayer(ctx, player.id, "锦标赛结束，出局");
+    }
+  }
+  const winner = ctx.state.players.find((p) => !p.isBot && p.chips > 0) ?? null;
+  t.status = "finished";
+  t.finishedAt = now;
+  t.championId = winner?.id ?? null;
+  t.championName = winner?.name ?? null;
+  t.reentryDeadlines.clear();
+  state.autoNextHandEnabled = false;
+  state.allowRebuy = false;
+  state.nextHandAt = null;
+  if (ctx.autoNextTimer) {
+    clearTimeout(ctx.autoNextTimer);
+    ctx.autoNextTimer = null;
+  }
+  pushTournamentLog(
+    ctx,
+    winner
+      ? `🏆 ${winner.name} 获得本届锦标赛冠军！`
+      : "本届锦标赛已结束",
+  );
+  return true;
+}
+
+export function syncTournamentState(
+  ctx: RoomContext,
+  now: number = Date.now(),
+): boolean {
+  const t = ctx.tournament;
+  if (!t || t.status !== "running") return false;
+  const betweenHands =
+    ctx.state.phase === "waiting" || ctx.state.phase === "showdown";
+  let changed = false;
+  if (betweenHands) {
+    if (maybeAdvanceTournamentLevel(ctx, now)) changed = true;
+    if (assignTournamentBustedPlayers(ctx, now)) changed = true;
+    if (expireTournamentReentries(ctx, now)) changed = true;
+    if (finishTournamentIfDecided(ctx, now)) changed = true;
+  } else if (expireTournamentReentries(ctx, now)) {
+    changed = true;
+  }
+  return changed;
+}
+
+function startTournament(
+  ctx: RoomContext,
+  now: number,
+): { ok: true } | { ok: false; error: string } {
+  const t = ctx.tournament;
+  if (!t) return { ok: false, error: "当前牌桌不是锦标赛" };
+  if (t.status === "finished") {
+    return { ok: false, error: "本届锦标赛已经结束" };
+  }
+  if (t.status === "running") return { ok: true };
+  if (ctx.state.phase !== "waiting" && ctx.state.phase !== "showdown") {
+    return { ok: false, error: "当前牌局尚未结束" };
+  }
+  const humans = ctx.state.players.filter((p) => !p.isBot);
+  if (humans.length < t.config.minPlayers) {
+    return {
+      ok: false,
+      error: `至少需要 ${t.config.minPlayers} 名玩家才能开赛`,
+    };
+  }
+  if (humans.length < 2) {
+    return { ok: false, error: "至少需要 2 名玩家才能开赛" };
+  }
+  t.status = "running";
+  t.startedAt = now;
+  t.finishedAt = null;
+  t.entries = humans.length;
+  t.championId = null;
+  t.championName = null;
+  t.reentryDeadlines.clear();
+  applyTournamentBlindLevel(ctx, 1, now);
+  ctx.state.allowRebuy = t.config.maxRebuys > 0;
+  ctx.state.autoNextHandEnabled = true;
+  ctx.state.nextHandAt = null;
+  pushTournamentLog(
+    ctx,
+    `锦标赛开赛：${humans.length} 人 · 第 1/${t.config.blindLevels.length} 级 · 初始盲注 ${ctx.state.smallBlind}/${ctx.state.bigBlind}`,
+  );
+  return { ok: true };
+}
+
+function buildTournamentView(
+  ctx: RoomContext,
+  viewerId: string,
+): TournamentView | undefined {
+  const t = ctx.tournament;
+  if (!t) return undefined;
+  const windowOpen = isTournamentRebuyWindow(ctx);
+  const viewer = ctx.state.players.find((p) => p.id === viewerId);
+  let myStatus: TournamentView["myStatus"] = "not_seated";
+  if (t.championId && t.championId === viewerId) myStatus = "champion";
+  else if (viewer) myStatus = "active";
+  else if (t.eliminatedIds.has(viewerId)) myStatus = "eliminated";
+
+  const levelCount = t.config.blindLevels.length;
+  return {
+    config: t.config,
+    status: t.status,
+    currentLevel: t.currentLevel,
+    levelCount,
+    startedAt: t.startedAt,
+    levelStartedAt: t.levelStartedAt,
+    nextLevelAt:
+      t.status === "running" &&
+      t.config.blindMode === "time" &&
+      t.levelStartedAt !== null &&
+      t.currentLevel < levelCount
+        ? t.levelStartedAt + t.config.levelDurationMinutes * 60 * 1000
+        : null,
+    handsUntilLevelUp:
+      t.status === "running" &&
+      t.config.blindMode === "hands" &&
+      t.currentLevel < levelCount
+        ? Math.max(
+            0,
+            t.config.handsPerLevel -
+              (ctx.state.handNumber - t.handsAtLevelStart),
+          )
+        : null,
+    lateRegistrationOpen:
+      t.status === "waiting" ||
+      (windowOpen && t.config.allowLateRegistration),
+    rebuyWindowOpen: windowOpen,
+    entries: t.status === "waiting" ? ctx.state.players.length : t.entries,
+    playersRemaining: ctx.state.players.filter((p) => !p.isBot).length,
+    championId: t.championId,
+    championName: t.championName,
+    myStatus,
+    myRebuys: t.rebuys.get(viewerId) ?? 0,
+    myRebuyDeadline: t.reentryDeadlines.get(viewerId) ?? null,
+  };
+}
+
+function rebuyTournamentPlayer(
+  ctx: RoomContext,
+  playerId: string,
+): { ok: true } | { ok: false; error: string } {
+  const t = ctx.tournament;
+  if (!t) return { ok: false, error: "当前牌桌不是锦标赛" };
+  if (t.status !== "running") {
+    return { ok: false, error: "锦标赛未开始或已结束，暂不可补码" };
+  }
+  if (!isTournamentRebuyWindow(ctx)) {
+    return { ok: false, error: "补码/复活窗口已关闭" };
+  }
+  const player = ctx.state.players.find((p) => p.id === playerId);
+  if (!player) return { ok: false, error: "你已不在牌桌上" };
+  const used = t.rebuys.get(playerId) ?? 0;
+  if (used >= t.config.maxRebuys) {
+    return { ok: false, error: "本场补码次数已用完" };
+  }
+  const wasBusted = player.chips <= 0;
+  if (!rebuyPlayerChips(ctx.state, playerId)) {
+    return { ok: false, error: "当前筹码已满或本局进行中，暂不可补码" };
+  }
+  t.rebuys.set(playerId, used + 1);
+  if (wasBusted) t.entries += 1;
+  t.reentryDeadlines.delete(playerId);
+  pushTournamentLog(
+    ctx,
+    `${player.name} ${wasBusted ? "补码复活" : "补码"}（已用 ${used + 1}/${t.config.maxRebuys} 次）`,
+  );
+  return { ok: true };
 }
 
 function getOrCreateRoom(roomId: string): RoomContext | null {
@@ -512,6 +924,7 @@ function sendJson(ws: WebSocket, payload: ServerWsMessage): void {
 }
 
 function toRoomSummary(ctx: RoomContext): RoomSummary {
+  const tournament = ctx.tournament;
   return {
     roomId: ctx.state.roomId,
     tableName: ctx.tableName,
@@ -524,6 +937,23 @@ function toRoomSummary(ctx: RoomContext): RoomSummary {
     allowRebuy: ctx.state.allowRebuy,
     botAutoReveal: Boolean(ctx.state.botAutoReveal),
     createdAt: ctx.createdAt,
+    roomMode: ctx.mode,
+    ...(tournament
+      ? {
+          tournament: {
+            status: tournament.status,
+            currentLevel: tournament.currentLevel,
+            levelCount: tournament.config.blindLevels.length,
+            buyIn: tournament.config.buyIn,
+            minPlayers: tournament.config.minPlayers,
+            maxPlayers: tournament.config.maxPlayers,
+            entries:
+              tournament.status === "waiting"
+                ? ctx.state.players.length
+                : tournament.entries,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1084,6 +1514,9 @@ function recordShowdownIfNeeded(ctx: RoomContext): void {
 function broadcastRoomState(ctx: RoomContext): void {
   ctx.lastActivityAt = Date.now();
   recordShowdownIfNeeded(ctx);
+  if (ctx.tournament) {
+    syncTournamentState(ctx, Date.now());
+  }
 
   const { state } = ctx;
   if (state.phase === "showdown") {
@@ -1103,9 +1536,12 @@ function broadcastRoomState(ctx: RoomContext): void {
 
   for (const session of sessions.values()) {
     if (session.roomId === ctx.state.roomId && session.playerId) {
+      const stateView = sanitizeTableForPlayer(ctx.state, session.playerId);
+      const tournamentView = buildTournamentView(ctx, session.playerId);
+      if (tournamentView) stateView.tournament = tournamentView;
       sendJson(session.ws, {
         type: "table_state",
-        state: sanitizeTableForPlayer(ctx.state, session.playerId),
+        state: stateView,
       });
     }
   }
@@ -1153,6 +1589,7 @@ function scheduleAutoNextHandIfNeeded(ctx: RoomContext): void {
   if (state.phase !== "showdown" || !state.autoNextHandEnabled) {
     return;
   }
+  if (ctx.tournament && ctx.tournament.status === "finished") return;
   const hasHuman = state.players.some(
     (p) => !p.isBot && p.connected && p.chips > 0,
   );
@@ -1173,6 +1610,13 @@ function scheduleAutoNextHandIfNeeded(ctx: RoomContext): void {
   ctx.autoNextTimer = setTimeout(() => {
     ctx.autoNextTimer = null;
     if (state.phase !== "showdown" || !state.autoNextHandEnabled) return;
+    if (ctx.tournament) {
+      syncTournamentState(ctx, Date.now());
+      if (ctx.tournament.status !== "running") {
+        broadcastRoomState(ctx);
+        return;
+      }
+    }
     autoRebuyBustedBots(state);
     if (!canStartHand(state)) return;
     ctx.departedContributors = [];
@@ -1322,13 +1766,18 @@ function cleanupPlayerFromCurrentRoom(
   if (!player) return;
 
   if (immediate) {
-    recordMidHandDeparture(ctx, playerId);
-    rememberDepartedPlayerChips(ctx, playerId);
-    removePlayerFromTable(ctx.state, playerId);
+    if (ctx.tournament && ctx.tournament.status === "running") {
+      eliminateTournamentPlayer(ctx, playerId, "主动离场，判负淘汰");
+    } else {
+      recordMidHandDeparture(ctx, playerId);
+      rememberDepartedPlayerChips(ctx, playerId);
+      removePlayerFromTable(ctx.state, playerId);
+    }
     ctx.seatSecrets.delete(playerId);
     ctx.playerUids.delete(playerId);
     ctx.consecutiveTimeouts.delete(playerId);
     ctx.opponentProfiler.resetPlayer(playerId);
+    if (ctx.tournament) syncTournamentState(ctx, Date.now());
     if (ctx.state.players.every((p) => p.isBot) && ctx.botTimer) {
       clearTimeout(ctx.botTimer);
       ctx.botTimer = null;
@@ -1344,6 +1793,36 @@ function cleanupPlayerFromCurrentRoom(
   const key = `${roomId}:${playerId}`;
   const existingTimer = disconnectTimers.get(key);
   if (existingTimer) clearTimeout(existingTimer);
+
+  // Tournament seats are kept while the network is down: the player is folded
+  // by the normal turn timeout, and three consecutive timeouts eliminate them.
+  // Do not remove the seat after 60s like cash games do.
+  if (ctx.tournament) {
+    if (ctx.state.hostId === playerId) {
+      disconnectTimers.set(
+        key,
+        setTimeout(() => {
+          disconnectTimers.delete(key);
+          const stillDisconnected = ctx.state.players.find(
+            (p) => p.id === playerId && !p.connected,
+          );
+          if (!stillDisconnected || ctx.state.hostId !== playerId) return;
+          const nextHost = ctx.state.players.find(
+            (p) => !p.isBot && p.connected && p.id !== playerId,
+          );
+          if (!nextHost) return;
+          ctx.state.hostId = nextHost.id;
+          pushTournamentLog(
+            ctx,
+            `${stillDisconnected.name} 掉线，房主转让给 ${nextHost.name}`,
+          );
+          broadcastRoomState(ctx);
+          broadcastRoomsList();
+        }, 60_000),
+      );
+    }
+    return;
+  }
 
   disconnectTimers.set(
     key,
@@ -1778,6 +2257,8 @@ async function startServer() {
       turnTimeoutSec,
       allowRebuy,
       botAutoReveal,
+      roomMode,
+      tournament,
     } = req.body ?? {};
     const created = createCustomRoom({
       tableName,
@@ -1790,11 +2271,18 @@ async function startServer() {
       allowRebuy: typeof allowRebuy === "boolean" ? allowRebuy : undefined,
       botAutoReveal:
         typeof botAutoReveal === "boolean" ? botAutoReveal : undefined,
+      roomMode: roomMode === "tournament" ? "tournament" : "cash",
+      tournament:
+        roomMode === "tournament" && tournament && typeof tournament === "object"
+          ? (tournament as TournamentConfig)
+          : undefined,
       creatorId,
       creatorSecret,
     });
     if (!created.ok) {
-      res.status(429).json({ error: created.error });
+      res
+        .status(created.error.includes("上限") ? 429 : 400)
+        .json({ error: created.error });
       return;
     }
     broadcastRoomsList();
@@ -2067,6 +2555,11 @@ async function startServer() {
               typeof msg.botAutoReveal === "boolean"
                 ? msg.botAutoReveal
                 : undefined,
+            roomMode: msg.roomMode === "tournament" ? "tournament" : "cash",
+            tournament:
+              msg.roomMode === "tournament" && msg.tournament
+                ? msg.tournament
+                : undefined,
             creatorId: session.playerId,
           });
           if (!created.ok) {
@@ -2209,6 +2702,58 @@ async function startServer() {
           if (existingPlayer?.isBot) {
             sendJson(ws, { type: "error", message: "不可接管陪练 AI 座位" });
             return;
+          }
+
+          let isTournamentLateEntry = false;
+          if (ctx.tournament) {
+            const tournament = ctx.tournament;
+            if (
+              tournament.eliminatedIds.has(cleanId) ||
+              (verifiedUid && tournament.eliminatedUids.has(verifiedUid))
+            ) {
+              sendJson(ws, {
+                type: "error",
+                message: "你已被本场锦标赛淘汰，无法重新入场",
+              });
+              return;
+            }
+            if (!existingPlayer) {
+              if (tournament.status === "finished") {
+                sendJson(ws, {
+                  type: "error",
+                  message: "本届锦标赛已结束，无法加入",
+                });
+                return;
+              }
+              if (tournament.status === "running") {
+                if (
+                  !tournament.config.allowLateRegistration ||
+                  !isLateEntryWindowOpen(
+                    tournament.config,
+                    tournament.currentLevel,
+                  )
+                ) {
+                  sendJson(ws, {
+                    type: "error",
+                    message: tournament.config.allowLateRegistration
+                      ? "锦标赛迟到报名窗口已关闭"
+                      : "锦标赛已开赛，禁止新玩家进入",
+                  });
+                  return;
+                }
+                isTournamentLateEntry = true;
+              }
+              if (
+                ctx.state.players.filter((p) => !p.isBot).length >=
+                tournament.config.maxPlayers
+              ) {
+                sendJson(ws, {
+                  type: "error",
+                  message: `本场锦标赛人数已达上限（${tournament.config.maxPlayers} 人）`,
+                });
+                return;
+              }
+            }
           }
 
           const storedSecret = ctx.seatSecrets.get(cleanId);
@@ -2387,6 +2932,13 @@ async function startServer() {
           if (verifiedUid) {
             ctx.playerUids.set(cleanId, verifiedUid);
           }
+          if (isTournamentLateEntry && ctx.tournament) {
+            ctx.tournament.entries += 1;
+            pushTournamentLog(
+              ctx,
+              `${cleanName} 迟到报名入场（第 ${ctx.tournament.currentLevel}/${ctx.tournament.config.blindLevels.length} 级）`,
+            );
+          }
           const warmStats =
             verifiedAccount?.behaviorStats ?? lbProfile.behaviorStats ?? null;
           if (warmStats) {
@@ -2487,21 +3039,61 @@ async function startServer() {
           !ctx.state.hostId || ctx.state.hostId === session.playerId;
 
         if (msg.type === "start_hand") {
-          const previewDealer = resolveNextHandSeats(ctx.state).dealerSeatIndex;
-          const starter = resolveNextHandStarter(ctx.state, previewDealer);
-          if (
-            starter.starterPlayerId &&
-            starter.starterPlayerId !== session.playerId
-          ) {
-            sendJson(ws, {
-              type: "error",
-              message: starter.isDealerControlled
-                ? starter.starterPlayerName
-                  ? `当前由庄位「${starter.starterPlayerName}」决定是否提前开启下一局`
-                  : "当前由庄位决定是否提前开启下一局"
-                : "仅房主或庄位可提前开启下一局",
-            });
-            return;
+          let tournamentFirstHand = false;
+          if (ctx.tournament) {
+            const tournament = ctx.tournament;
+            if (tournament.status === "finished") {
+              sendJson(ws, {
+                type: "error",
+                message: "本届锦标赛已经结束",
+              });
+              return;
+            }
+            if (tournament.status === "waiting") {
+              if (!isRoomHost) {
+                sendJson(ws, {
+                  type: "error",
+                  message: "仅房主可以开始锦标赛",
+                });
+                return;
+              }
+              const startedTournament = startTournament(ctx, Date.now());
+              if (!startedTournament.ok) {
+                sendJson(ws, {
+                  type: "error",
+                  message: startedTournament.error,
+                });
+                return;
+              }
+              tournamentFirstHand = true;
+            }
+            syncTournamentState(ctx, Date.now());
+            if ((ctx.tournament as TournamentRuntime | null)?.status === "finished") {
+              sendJson(ws, {
+                type: "error",
+                message: "本届锦标赛已经结束",
+              });
+              broadcastRoomState(ctx);
+              return;
+            }
+          }
+          if (!tournamentFirstHand) {
+            const previewDealer = resolveNextHandSeats(ctx.state).dealerSeatIndex;
+            const starter = resolveNextHandStarter(ctx.state, previewDealer);
+            if (
+              starter.starterPlayerId &&
+              starter.starterPlayerId !== session.playerId
+            ) {
+              sendJson(ws, {
+                type: "error",
+                message: starter.isDealerControlled
+                  ? starter.starterPlayerName
+                    ? `当前由庄位「${starter.starterPlayerName}」决定是否提前开启下一局`
+                    : "当前由庄位决定是否提前开启下一局"
+                  : "仅房主或庄位可提前开启下一局",
+              });
+              return;
+            }
           }
           autoRebuyBustedBots(ctx.state);
           if (!canStartHand(ctx.state)) {
@@ -2652,6 +3244,13 @@ async function startServer() {
         }
 
         if (msg.type === "add_bot") {
+          if (ctx.tournament) {
+            sendJson(ws, {
+              type: "error",
+              message: "锦标赛不允许机器人参赛",
+            });
+            return;
+          }
           if (!isRoomHost) {
             sendJson(ws, { type: "error", message: "仅房主可添加陪练" });
             return;
@@ -2670,6 +3269,13 @@ async function startServer() {
         }
 
         if (msg.type === "fill_bots") {
+          if (ctx.tournament) {
+            sendJson(ws, {
+              type: "error",
+              message: "锦标赛不允许机器人参赛",
+            });
+            return;
+          }
           if (!isRoomHost) {
             sendJson(ws, { type: "error", message: "仅房主可一键补满陪练" });
             return;
@@ -2720,6 +3326,16 @@ async function startServer() {
         }
 
         if (msg.type === "rebuy") {
+          if (ctx.tournament) {
+            const res = rebuyTournamentPlayer(ctx, session.playerId);
+            if (!res.ok) {
+              sendJson(ws, { type: "error", message: res.error });
+              return;
+            }
+            broadcastRoomState(ctx);
+            broadcastRoomsList();
+            return;
+          }
           if (!ctx.state.allowRebuy) {
             sendJson(ws, { type: "error", message: "本牌桌已禁止补充筹码" });
             return;
@@ -2737,6 +3353,13 @@ async function startServer() {
         }
 
         if (msg.type === "update_blind_settings") {
+          if (ctx.tournament) {
+            sendJson(ws, {
+              type: "error",
+              message: "锦标赛盲注由盲注级别表自动控制，无法手动修改",
+            });
+            return;
+          }
           if (!isRoomHost) {
             sendJson(ws, { type: "error", message: "仅房主可调整盲注设置" });
             return;
@@ -2908,6 +3531,7 @@ async function startServer() {
               (ctx.consecutiveTimeouts.get(turnPlayer.id) ?? 0) + 1;
             ctx.consecutiveTimeouts.set(turnPlayer.id, strikes);
             if (strikes >= AFK_MAX_CONSECUTIVE_TIMEOUTS) {
+              let handled = false;
               for (const s of sessions.values()) {
                 if (s.roomId === state.roomId && s.playerId === turnPlayer.id) {
                   sendJson(s.ws, {
@@ -2915,14 +3539,42 @@ async function startServer() {
                     message: `连续 ${AFK_MAX_CONSECUTIVE_TIMEOUTS} 次操作超时，已自动离座`,
                   });
                   cleanupPlayerFromCurrentRoom(s, true);
+                  handled = true;
                   break;
                 }
+              }
+              if (
+                !handled &&
+                ctx.tournament &&
+                ctx.tournament.status === "running"
+              ) {
+                eliminateTournamentPlayer(
+                  ctx,
+                  turnPlayer.id,
+                  `连续 ${AFK_MAX_CONSECUTIVE_TIMEOUTS} 次操作超时，判负淘汰`,
+                );
+                syncTournamentState(ctx, now);
+                broadcastRoomState(ctx);
+                broadcastRoomsList();
               }
               continue;
             }
           }
           broadcastRoomState(ctx);
         }
+      }
+    }
+  }, 1000);
+
+  const tournamentTickInterval = setInterval(() => {
+    const now = Date.now();
+    for (const ctx of rooms.values()) {
+      const tournament = ctx.tournament;
+      if (!tournament || tournament.status !== "running") continue;
+      const changed = syncTournamentState(ctx, now);
+      if (changed) {
+        broadcastRoomState(ctx);
+        broadcastRoomsList();
       }
     }
   }, 1000);
@@ -2938,6 +3590,7 @@ async function startServer() {
     clearInterval(heartbeatInterval);
     clearInterval(gcInterval);
     clearInterval(turnWatchdogInterval);
+    clearInterval(tournamentTickInterval);
 
     for (const ctx of rooms.values()) {
       clearRoomTimers(ctx);

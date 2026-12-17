@@ -9,6 +9,7 @@ import {
   Play,
   RefreshCw,
   SlidersHorizontal,
+  Trophy,
   UserPlus,
   Volume2,
   VolumeX,
@@ -501,9 +502,20 @@ export function PokerTable({
 
   const isHost = !table.hostId || table.hostId === myPlayerId;
 
+  const tournament = table.tournament;
+  const isTournament = Boolean(tournament);
+  const tournamentFinished = tournament?.status === 'finished';
+  const tournamentWaiting = tournament?.status === 'waiting';
+  const tournamentCanStartCount = tournament
+    ? table.players.filter((p) => !p.isBot && (tournamentWaiting || p.chips > 0)).length
+    : 0;
   const hasEnoughPlayersToStart =
+    !tournamentFinished &&
     (table.phase === 'waiting' || table.phase === 'showdown') &&
-    table.players.filter((p) => p.chips > 0 || p.isBot).length >= 2;
+    (tournament
+      ? tournamentCanStartCount >=
+        (tournamentWaiting ? tournament!.config.minPlayers : 2)
+      : table.players.filter((p) => p.chips > 0 || p.isBot).length >= 2);
 
   const nextHandStarter = useMemo(
     () => resolveNextHandStarter(table, table.previewNextBlinds.dealerSeatIndex),
@@ -512,7 +524,10 @@ export function PokerTable({
 
   const canStart =
     hasEnoughPlayersToStart &&
-    (!nextHandStarter.starterPlayerId || nextHandStarter.starterPlayerId === myPlayerId);
+    (tournamentWaiting
+      ? isHost
+      : !nextHandStarter.starterPlayerId ||
+        nextHandStarter.starterPlayerId === myPlayerId);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -577,10 +592,19 @@ export function PokerTable({
 
   const canAddBot =
     isHost &&
+    !isTournament &&
     (table.phase === 'waiting' || table.phase === 'showdown') &&
     table.players.length < 22;
 
-  const allowRebuy = table.allowRebuy !== false;
+  const allowRebuy = isTournament
+    ? Boolean(
+        tournament &&
+          tournament.status === 'running' &&
+          tournament.rebuyWindowOpen &&
+          tournament.myRebuys < tournament.config.maxRebuys &&
+          tournament.myStatus === 'active'
+      )
+    : table.allowRebuy !== false;
 
   const isSelfIdleForRebuy =
     Boolean(selfPlayer) &&
@@ -590,15 +614,23 @@ export function PokerTable({
       selfPlayer!.folded);
 
   const isSelfBusted =
-    Boolean(selfPlayer) && selfPlayer!.chips < table.bigBlind && isSelfIdleForRebuy;
+    Boolean(selfPlayer) &&
+    isSelfIdleForRebuy &&
+    (isTournament
+      ? selfPlayer!.chips <= 0
+      : selfPlayer!.chips < table.bigBlind);
 
   const canTopUp =
     allowRebuy &&
     Boolean(selfPlayer) &&
+    selfPlayer!.chips > 0 &&
     selfPlayer!.chips < table.startingChips &&
     isSelfIdleForRebuy;
 
-  const canRemoveBots = isHost && (table.phase === 'waiting' || table.phase === 'showdown');
+  const canRemoveBots =
+    isHost &&
+    !isTournament &&
+    (table.phase === 'waiting' || table.phase === 'showdown');
   const completedHeroHands = useMemo(
     () =>
       table.analytics.handHistory.filter((h) => h.players.some((p) => p.id === myPlayerId)).length,
@@ -697,6 +729,15 @@ export function PokerTable({
   };
 
   const statusText = useMemo(() => {
+    if (tournament?.status === 'finished') {
+      return tournament.championName
+        ? `锦标赛结束 · 冠军：${tournament.championName}`
+        : '锦标赛已结束';
+    }
+    if (tournament?.status === 'waiting') {
+      const humanCount = table.players.filter((p) => !p.isBot).length;
+      return `锦标赛等待开赛：当前 ${humanCount} 人，至少 ${tournament.config.minPlayers} 人，由房主统一开赛`;
+    }
     if (table.allInRunout) {
       return '全员全下 · 正在自动逐街翻牌决胜…';
     }
@@ -716,7 +757,38 @@ export function PokerTable({
       return `等待 ${activeTurnPlayer.name} 行动…`;
     }
     return '发牌中…';
-  }, [table.allInRunout, table.phase, table.players.length, table.winners, activeTurnPlayer]);
+  }, [
+    table.allInRunout,
+    table.phase,
+    table.players.length,
+    table.players,
+    table.winners,
+    activeTurnPlayer,
+    tournament,
+  ]);
+
+  const tournamentClockText = (() => {
+    if (!tournament) return null;
+    if (tournament.status === 'waiting') return '等待开赛';
+    if (tournament.status === 'finished') return '已结束';
+    if (tournament.config.blindMode === 'time') {
+      if (tournament.nextLevelAt === null) return '已达最高级别';
+      const secs = Math.max(0, Math.ceil((tournament.nextLevelAt - now) / 1000));
+      if (secs <= 0) return '本局结束后升盲';
+      const mins = Math.floor(secs / 60);
+      return `${mins}:${String(secs % 60).padStart(2, '0')} 后升盲`;
+    }
+    if (tournament.handsUntilLevelUp === null) return '已达最高级别';
+    return `${tournament.handsUntilLevelUp} 手后升盲`;
+  })();
+
+  const myRebuySecondsLeft =
+    tournament?.myRebuyDeadline
+      ? Math.max(0, Math.ceil((tournament.myRebuyDeadline - now) / 1000))
+      : null;
+  const myRemainingRebuys = tournament
+    ? Math.max(0, tournament.config.maxRebuys - tournament.myRebuys)
+    : 0;
 
   return (
     <div className="pointer-events-none relative z-10 flex min-h-dvh flex-col justify-between text-[#F3F1EC]">
@@ -740,6 +812,18 @@ export function PokerTable({
             <span className="font-mono-num font-semibold tracking-wider text-[#E5C989] whitespace-nowrap truncate max-w-[74px] sm:max-w-none">
               {table.roomId}
             </span>
+            {isTournament && tournament && (
+              <>
+                <span aria-hidden="true" className="text-white/15 hidden sm:inline">·</span>
+                <span
+                  data-testid="tournament-level-label"
+                  className="inline-flex items-center gap-1 font-mono-num text-[10px] sm:text-[11px] text-[#E8CF96] whitespace-nowrap shrink-0"
+                >
+                  <Trophy className="h-3 w-3" aria-hidden="true" />
+                  第 {tournament.currentLevel}/{tournament.levelCount} 级
+                </span>
+              </>
+            )}
             <span aria-hidden="true" className="text-white/15 hidden sm:inline">·</span>
             <button
               type="button"
@@ -752,6 +836,11 @@ export function PokerTable({
               <span>
                 {table.smallBlind}/{table.bigBlind}
               </span>
+              {table.ante > 0 && (
+                <span className="text-[10px] text-[#8CC9AA]">
+                  +{table.ante}
+                </span>
+              )}
               {table.pendingBlinds && (
                 <span className="text-[10px] text-[#8CC9AA]">
                   → {table.pendingBlinds.smallBlind}/{table.pendingBlinds.bigBlind}
@@ -767,7 +856,7 @@ export function PokerTable({
             >
               {table.turnTimeoutSec === 0 ? '不限时' : `${table.turnTimeoutSec}s`}
             </span>
-            {!allowRebuy && (
+            {!isTournament && !allowRebuy && (
               <>
                 <span aria-hidden="true" className="text-white/15 hidden sm:inline">·</span>
                 <span
@@ -1148,6 +1237,66 @@ export function PokerTable({
             </section>
           )}
 
+          {/* Tournament Status Strip */}
+          {tournament && (
+            <div
+              data-testid="tournament-hud"
+              className="pointer-events-auto flex max-w-[94vw] flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded border border-[#D4A853]/35 bg-[#0A0C0E]/92 px-3 py-1.5 text-[11px] text-[#C8D0CC] shadow-[0_10px_28px_rgba(0,0,0,0.55)] backdrop-blur-sm"
+            >
+              <span className="inline-flex items-center gap-1 font-semibold text-[#F0DFB3]">
+                <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                锦标赛 · 第 {tournament.currentLevel}/{tournament.levelCount} 级
+              </span>
+              <span className="font-mono-num">
+                盲注 {table.smallBlind}/{table.bigBlind}
+                {table.ante > 0 ? ` · 前注 ${table.ante}` : ''}
+              </span>
+              {tournamentClockText && (
+                <span className="font-mono-num text-[#8CC9AA]">
+                  {tournamentClockText}
+                </span>
+              )}
+              <span>
+                剩余 {tournament.playersRemaining} 人 · 报名 {tournament.entries} 人次
+              </span>
+              {tournament.status === 'running' &&
+                tournament.rebuyWindowOpen &&
+                tournament.config.maxRebuys > 0 && (
+                  <span className="text-[#8CC9AA]">
+                    补码/迟到报名窗口开放中（最多 {tournament.config.maxRebuys} 次）
+                  </span>
+                )}
+              {tournament.status === 'running' &&
+                !tournament.rebuyWindowOpen &&
+                tournament.config.maxRebuys > 0 && (
+                  <span className="text-[#A1ABA6]">补码/迟到报名窗口已关闭</span>
+                )}
+              {tournament.status === 'finished' && (
+                <span className="text-[#F0DFB3]">
+                  冠军：{tournament.championName ?? '—'}
+                </span>
+              )}
+            </div>
+          )}
+
+          {tournament?.myStatus === 'eliminated' && (
+            <div
+              data-testid="tournament-eliminated-banner"
+              className="pointer-events-auto rounded border border-[#DC2626]/35 bg-[#1B1113]/92 px-4 py-1.5 text-xs text-[#FCA5A5]"
+            >
+              你已在本届锦标赛中出局，可继续观战或离开房间
+            </div>
+          )}
+
+          {tournament?.myStatus === 'champion' && (
+            <div
+              data-testid="tournament-champion-banner"
+              className="pointer-events-auto rounded border border-[#D4A853]/55 bg-[#1A150B]/94 px-4 py-1.5 text-xs font-semibold text-[#F5E4B8]"
+            >
+              🏆 恭喜你获得本届锦标赛冠军！
+            </div>
+          )}
+
           {/* All-in Runout Indicator */}
           {table.allInRunout && (
             <div
@@ -1192,7 +1341,9 @@ export function PokerTable({
                 >
                   <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
                   <span>
-                    {table.phase === 'showdown'
+                    {tournamentWaiting
+                      ? '开始比赛'
+                      : table.phase === 'showdown'
                       ? nextHandSeconds !== null
                         ? `立即下一局 (${nextHandSeconds}s)`
                         : '下一局'
@@ -1200,6 +1351,15 @@ export function PokerTable({
                   </span>
                   <span className="hidden sm:inline text-xs font-semibold opacity-70">[N]</span>
                 </button>
+              ) : tournamentWaiting ? (
+                <span
+                  data-testid="tournament-waiting-message"
+                  className="inline-flex h-9 items-center rounded border border-white/[0.1] bg-[#0B0E10]/88 px-3.5 text-xs text-[#9AA5A0] whitespace-nowrap"
+                >
+                  {hasEnoughPlayersToStart
+                    ? `等待房主${table.hostId ? `「${table.players.find((p) => p.id === table.hostId)?.name ?? ''}」` : ''}开赛`
+                    : `等待更多玩家 · 当前 ${tournamentCanStartCount} / 至少 ${tournament?.config.minPlayers ?? 2} 人`}
+                </span>
               ) : hasEnoughPlayersToStart && nextHandStarter.starterPlayerName ? (
                 <span
                   data-testid="waiting-dealer-next-hand"
@@ -1292,7 +1452,11 @@ export function PokerTable({
                   className="touch-manipulation flex h-11 sm:h-9 items-center gap-1.5 rounded border border-[#D4A853]/35 bg-[#0B0E10]/90 px-3.5 text-xs sm:text-sm font-medium text-[#E8CF96] hover:border-[#D4A853]/70 hover:bg-[#171510] transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <RefreshCw className="h-3.5 w-3.5 text-[#D4A853]" aria-hidden="true" />
-                  <span>补满筹码 ({table.startingChips.toLocaleString()})</span>
+                  <span>
+                    {isTournament
+                      ? `补码 (剩 ${myRemainingRebuys} 次)`
+                      : `补满筹码 (${table.startingChips.toLocaleString()})`}
+                  </span>
                 </button>
               )}
             </div>
@@ -1305,9 +1469,17 @@ export function PokerTable({
               className="pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-md border border-white/[0.12] border-l-2 border-l-[#D4A853] bg-[#0B0E10]/95 backdrop-blur-md px-4 py-2.5 text-xs text-[#D6DDD9] shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
             >
               <span>
-                {allowRebuy
-                  ? '筹码不足无法参与本局，可补充筹码后在下局继续上桌'
-                  : '筹码已归零出局，本牌桌未开启补充筹码，可继续观战或复盘本场牌局'}
+                {isTournament
+                  ? allowRebuy
+                    ? `筹码已归零，可在截止窗口内补码复活（剩余 ${myRemainingRebuys} 次${
+                        myRebuySecondsLeft !== null
+                          ? ` · ${myRebuySecondsLeft}s 内决定`
+                          : ''
+                      }）`
+                    : '筹码已归零，已无补码机会或补码窗口已关闭'
+                  : allowRebuy
+                    ? '筹码不足无法参与本局，可补充筹码后在下局继续上桌'
+                    : '筹码已归零出局，本牌桌未开启补充筹码，可继续观战或复盘本场牌局'}
               </span>
               <div className="flex items-center gap-2 shrink-0">
                 {allowRebuy && (
@@ -1319,7 +1491,11 @@ export function PokerTable({
                     className="touch-manipulation inline-flex h-8 items-center gap-1.5 rounded bg-[#D4A853] px-3.5 text-xs font-bold text-[#0F1210] hover:bg-[#E1B968] transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>补充筹码 ({table.startingChips.toLocaleString()})</span>
+                    <span>
+                      {isTournament
+                        ? `补码复活 (${table.startingChips.toLocaleString()})`
+                        : `补充筹码 (${table.startingChips.toLocaleString()})`}
+                    </span>
                   </button>
                 )}
                 {hasCompletedHands && (
@@ -1426,6 +1602,7 @@ export function PokerTable({
         open={blindModalOpen}
         table={table}
         isHost={isHost}
+        tournamentMode={isTournament}
         botChatStatus={botChatStatus}
         bgmEnabled={bgmEnabled}
         muted={muted}

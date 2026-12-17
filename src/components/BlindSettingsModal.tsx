@@ -21,6 +21,7 @@ interface BlindSettingsModalProps {
   open: boolean;
   table: ClientTableView;
   isHost: boolean;
+  tournamentMode?: boolean;
   botChatStatus?: BotChatStatus;
   bgmEnabled?: boolean;
   muted?: boolean;
@@ -121,6 +122,7 @@ export function BlindSettingsModal({
   open,
   table,
   isHost,
+  tournamentMode = false,
   botChatStatus = { enabled: false, configured: false, source: 'none' },
   bgmEnabled = true,
   muted = false,
@@ -345,7 +347,42 @@ export function BlindSettingsModal({
         </div>
 
         {/* Tab 1: Blinds & Seat Positions */}
-        {activeTab === 'blinds' && (
+        {activeTab === 'blinds' && (tournamentMode ? (
+          <div className="space-y-3 p-6 text-xs text-[#C8D0CC]">
+            <div className="rounded border border-[#D4A853]/30 bg-[#D4A853]/[0.06] px-3 py-2.5">
+              <div className="font-semibold text-[#F0DFB3]">锦标赛模式</div>
+              <p className="mt-1 text-[11px] leading-relaxed text-[#A9B3AE]">
+                盲注与前注由锦标赛级别表自动控制，不能手动修改。当前第{' '}
+                {table.tournament?.currentLevel ?? 1}/
+                {table.tournament?.levelCount ?? 1} 级。
+              </p>
+            </div>
+            <div className="flex items-center justify-between rounded border border-white/[0.08] bg-[#080A0B] px-3 py-2">
+              <span>当前盲注</span>
+              <span className="font-mono-num text-[#E8CF96]">
+                {table.smallBlind}/{table.bigBlind}
+                {table.ante > 0 ? ` · 前注 ${table.ante}` : ''}
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded border border-white/[0.08] bg-[#080A0B] px-3 py-2">
+              <span>升盲方式</span>
+              <span>
+                {table.tournament?.config.blindMode === 'hands'
+                  ? `每 ${table.tournament?.config.handsPerLevel} 手`
+                  : `每 ${table.tournament?.config.levelDurationMinutes} 分钟`}
+              </span>
+            </div>
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-9 px-3 text-xs text-[#9AA5A0] hover:text-white transition-colors"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        ) : (
           <form onSubmit={handleBlindSubmit} className="p-6 space-y-5">
             <section className="space-y-3">
               <div className="flex items-center justify-between">
@@ -584,7 +621,7 @@ export function BlindSettingsModal({
               )}
             </div>
           </form>
-        )}
+        ))}
 
         {/* Tab 2: Companion & Audio Settings */}
         {activeTab === 'companion' && (

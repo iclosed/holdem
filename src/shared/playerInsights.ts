@@ -476,7 +476,7 @@ export function extractHandBehaviorDeltas(
   let pfaCbet = false;
 
   for (const pt of timeline) {
-    if (pt.actionType === 'blind' || pt.actionType === 'refund') continue;
+    if (pt.actionType === 'blind' || pt.actionType === 'ante' || pt.actionType === 'refund') continue;
 
     if (pt.street !== currentStreet) {
       currentStreet = pt.street;
