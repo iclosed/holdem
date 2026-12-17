@@ -1806,8 +1806,6 @@ function createCardFace(card: Card, maxAniso: number): THREE.CanvasTexture {
       ctx.fillStyle = ink;
       drawSuitPath(ctx, card.suit, w / 2, h / 2, 132);
     }
-  } else if (card.rank >= 11) {
-    drawCourtPortrait(ctx, card.rank, card.suit, ink, w, h);
   } else {
     // Match the 2D hand-card face: one oversized suit symbol in the middle.
     ctx.fillStyle = ink;

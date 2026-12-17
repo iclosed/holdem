@@ -88,7 +88,6 @@ export function PlayingCard({
   const colorClass = isRed ? 'text-[#C61D28]' : 'text-[#12151B]';
   const rankStr = isJoker ? (isBigJoker ? '大鬼' : '小鬼') : formatRank(card.rank);
   const suitStr = isJoker ? '' : SUIT_LABELS[card.suit];
-  const isCourt = !isJoker && card.rank >= 11 && card.rank <= 13;
   const isAceOfSpades = !isJoker && card.rank === 14 && card.suit === 'spades';
 
   const cornerPipClass =
@@ -141,7 +140,7 @@ export function PlayingCard({
       aria-label={`${rankStr}${suitStr}`}
     >
       {/* Classic illustrated court / joker portrait panel */}
-      {(isCourt || isJoker) && (
+      {isJoker && (
         <div
           className={`pointer-events-none absolute z-[1] flex items-center justify-center ${portraitInsetClass}`}
         >
@@ -179,7 +178,7 @@ export function PlayingCard({
 
       {/* Center pip (for non-court, non-joker cards) */}
       <div className={`pointer-events-none relative z-10 flex flex-1 items-center justify-center ${colorClass}`}>
-        {isCourt || isJoker ? null : isAceOfSpades ? (
+        {isJoker ? null : isAceOfSpades ? (
           <div className="relative flex items-center justify-center">
             <div className="absolute -inset-1.5 rounded-full border border-[#C59B43]/45" />
             <SuitSvg suit="spades" className={centerPipClass} />
